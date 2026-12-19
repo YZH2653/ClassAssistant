@@ -4,7 +4,9 @@
 //   a) 设备支持范围含 16000Hz → 直接以 16kHz 建流（整条链路免重采样，同率直通）
 //   b) 否则默认配置 + 抗混叠重采样回退（rubato 低通，替换旧线性插值）
 // 回调内复用 scratch 缓冲（#4），队列满丢帧时累计丢帧毫秒随帧带给消费端（#5）。
-use std::sync::mpsc::{self as std_mpsc, SyncSender, TrySendError};
+use std::sync::mpsc as std_mpsc;
+
+use tokio::sync::mpsc::{error::TrySendError, Sender};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, SampleRate, StreamConfig};
@@ -37,7 +39,7 @@ impl AudioCapture for CpalCapture {
 
     fn start(
         &self,
-        tx: SyncSender<AudioFrame>,
+        tx: Sender<AudioFrame>,
         options: &CaptureOptions,
     ) -> Result<Box<dyn CaptureHandle>, AudioError> {
         let options = options.clone();
@@ -56,7 +58,7 @@ impl AudioCapture for CpalCapture {
 
 // 专用线程：建流（Stream 不跨线程）→ 通知就绪 → 等停止
 fn run_capture(
-    tx: SyncSender<AudioFrame>,
+    tx: Sender<AudioFrame>,
     stop_rx: std_mpsc::Receiver<()>,
     ready_tx: std_mpsc::Sender<Result<(), AudioError>>,
     options: CaptureOptions,
@@ -108,7 +110,7 @@ fn pick_device(name: Option<&str>) -> Result<cpal::Device, AudioError> {
 
 // 建流：优先 16kHz 直采（免重采样），否则默认配置 + 抗混叠重采样
 fn build_stream(
-    tx: SyncSender<AudioFrame>,
+    tx: Sender<AudioFrame>,
     options: &CaptureOptions,
 ) -> Result<cpal::Stream, AudioError> {
     let device = pick_device(options.device_name.as_deref())?;
@@ -176,7 +178,7 @@ fn build_with_format(
     config: &StreamConfig,
     input_rate: u32,
     channels: usize,
-    tx: SyncSender<AudioFrame>,
+    tx: Sender<AudioFrame>,
     options: &CaptureOptions,
 ) -> Result<cpal::Stream, AudioError> {
     if !matches!(
@@ -282,7 +284,7 @@ pub fn to_mono_s16(samples: &[f32], channels: usize) -> Vec<i16> {
 
 // 帧处理器：回调闭包持有，跨回调复用（缓冲复用 + 重采样状态 + 丢帧统计）
 struct FrameProcessor {
-    tx: SyncSender<AudioFrame>,
+    tx: Sender<AudioFrame>,
     channels: usize,
     auto_gain: bool,
     // 重采样器（None = 同率直通快路径）
@@ -302,7 +304,7 @@ struct FrameProcessor {
 
 impl FrameProcessor {
     fn new(
-        tx: SyncSender<AudioFrame>,
+        tx: Sender<AudioFrame>,
         channels: usize,
         input_rate: u32,
         auto_gain: bool,
@@ -406,9 +408,10 @@ impl FrameProcessor {
             dropped_total_ms: self.dropped_total_ms,
         };
         self.tick += duration_ms;
+        // 实时回调绝不能阻塞：try_send 非阻塞，满/关都丢帧并回收载荷
         match self.tx.try_send(frame) {
             Ok(()) => {}
-            Err(TrySendError::Full(frame) | TrySendError::Disconnected(frame)) => {
+            Err(TrySendError::Full(frame) | TrySendError::Closed(frame)) => {
                 // 队列满丢帧：累计丢帧时长（后续帧携带该累计值），并回收载荷缓冲
                 self.dropped_total_ms += duration_ms;
                 self.payload = frame.pcm_s16le;
@@ -450,7 +453,7 @@ mod tests {
     // 同率直通：16kHz 输入逐样本等价于 to_mono_s16（#3a 免重采样链路）
     #[test]
     fn same_rate_frames_pass_through_unchanged() {
-        let (tx, rx) = std_mpsc::sync_channel(8);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let mut proc = FrameProcessor::new(tx, 1, TARGET_RATE, false).unwrap();
         let samples: Vec<f32> = (0..160).map(|i| (i as f32 / 80.0 - 1.0) * 0.5).collect();
         proc.push_f32(&samples);
@@ -472,7 +475,7 @@ mod tests {
     // 时间轴随输出毫秒推进
     #[test]
     fn frame_tick_advances_with_output_ms() {
-        let (tx, rx) = std_mpsc::sync_channel(8);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let mut proc = FrameProcessor::new(tx, 1, TARGET_RATE, false).unwrap();
         for _ in 0..3 {
             proc.push_f32(&vec![0.1f32; 160]); // 10ms@16k
@@ -486,7 +489,7 @@ mod tests {
     // 队列满丢帧：累计丢帧毫秒随后续帧带给消费端（#5）
     #[test]
     fn dropped_frames_accumulate_ms_on_later_frames() {
-        let (tx, rx) = std_mpsc::sync_channel(1);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let mut proc = FrameProcessor::new(tx, 1, TARGET_RATE, false).unwrap();
         proc.push_f32(&vec![0.2f32; 160]); // 入队成功
         proc.push_f32(&vec![0.2f32; 160]); // 队列满 → 丢 10ms
@@ -503,7 +506,7 @@ mod tests {
     // 48kHz 回调经重采样产出 16kHz 帧（长度比 + 抗混叠链路冒烟）
     #[test]
     fn resampled_frames_are_16k_mono() {
-        let (tx, rx) = std_mpsc::sync_channel(16);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let mut proc = FrameProcessor::new(tx, 1, 48000, false).unwrap();
         let samples: Vec<f32> = (0..4800)
             .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48000.0).sin() * 0.5)

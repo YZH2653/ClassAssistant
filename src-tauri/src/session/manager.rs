@@ -254,7 +254,9 @@ impl Actor {
         self.segments.clear();
         self.summary = None;
 
-        let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel(64);
+        // 帧通道：tokio 有界通道（#11 事件驱动），采集线程 try_send 非阻塞投递，
+        // 不再经 std 通道 + 中转线程搬运
+        let (frame_tx, frame_rx) = mpsc::channel(256);
         let capture = match providers.capture.start(frame_tx, &options) {
             Ok(capture) => capture,
             Err(e) => {
@@ -263,20 +265,12 @@ impl Actor {
                 return Err(AppError::new(ErrorScope::Audio, e.0));
             }
         };
-        let (tok_tx, tok_rx) = mpsc::channel(64);
-        std::thread::spawn(move || {
-            while let Ok(frame) = frame_rx.recv() {
-                if tok_tx.blocking_send(frame).is_err() {
-                    break;
-                }
-            }
-        });
 
         let asr = providers.asr.clone();
         let cmd_tx = self.cmd_tx.clone();
         let pipeline_sid = id.clone();
         tokio::spawn(async move {
-            run_pipeline(asr, tok_rx, cmd_tx, pipeline_sid).await;
+            run_pipeline(asr, frame_rx, cmd_tx, pipeline_sid).await;
         });
 
         self.ctx = Some(SessionCtx {
@@ -618,7 +612,7 @@ impl DropAlert {
     }
 }
 
-// 采集 → ASR → 事件回传（单任务：批量推帧 + 限时等事件）
+// 采集 → ASR → 事件回传（单任务事件驱动：新帧与识别事件谁先到处理谁，#11）
 async fn run_pipeline(
     asr: Arc<dyn AsrProvider>,
     mut frames: mpsc::Receiver<AudioFrame>,
@@ -650,49 +644,58 @@ async fn run_pipeline(
     let mut finished = false;
     // 推流失败后不再送音频，但继续把事件送完，避免吞掉错误提示
     let mut push_failed = false;
+    // 事件驱动（#11）：同时等「新音频帧」与「识别事件」，谁先到处理谁，不再定时轮询
     loop {
-        if !push_failed {
-            while let Ok(frame) = frames.try_recv() {
-                // 丢帧可见（#5）：累计丢帧每再增 1 秒告警一次
-                if drop_alert.should_alert(frame.dropped_total_ms) {
-                    let _ = cmd_tx.try_send(ManagerCmd::AudioDropped);
-                }
-                let peak = crate::audio::peak_of_pcm(&frame.pcm_s16le);
-                if peak > max_peak {
-                    max_peak = peak;
-                }
-                if last_level.elapsed().as_millis() >= 200 {
-                    last_level = std::time::Instant::now();
-                    let _ = cmd_tx.try_send(ManagerCmd::Level { level: peak });
-                }
-                if stream.push_audio(frame).await.is_err() {
-                    // 识别中断·推流失败（#12）：不再送音频，但继续把事件送完
-                    log::error!("识别流推流失败，音频不再送入识别");
-                    push_failed = true;
-                    break;
-                }
-            }
-        }
-        if !finished && frames.is_closed() {
-            finished = true;
-            let _ = stream.finish().await;
-        }
-        let polled = tokio::time::timeout(std::time::Duration::from_millis(5), stream.next_event())
-            .await;
-        match polled {
-            Ok(Some(event)) => {
-                let ended = matches!(event, AsrEvent::Ended);
-                let _ = cmd_tx.send(ManagerCmd::Asr(event)).await;
-                if ended {
-                    break;
+        tokio::select! {
+            biased;
+            // 新帧到达 → 推流 + 峰值统计；None = 帧通道关闭 → finish() 收尾后只等事件
+            frame = frames.recv(), if !finished => {
+                match frame {
+                    Some(frame) if !push_failed => {
+                        // 丢帧可见（#5）：累计丢帧每再增 1 秒告警一次
+                        if drop_alert.should_alert(frame.dropped_total_ms) {
+                            let _ = cmd_tx.try_send(ManagerCmd::AudioDropped);
+                        }
+                        let peak = crate::audio::peak_of_pcm(&frame.pcm_s16le);
+                        if peak > max_peak {
+                            max_peak = peak;
+                        }
+                        if last_level.elapsed().as_millis() >= 200 {
+                            last_level = std::time::Instant::now();
+                            let _ = cmd_tx.try_send(ManagerCmd::Level { level: peak });
+                        }
+                        if stream.push_audio(frame).await.is_err() {
+                            // 识别中断·推流失败（#12）：不再送音频，但继续把事件送完
+                            log::error!("识别流推流失败，音频不再送入识别");
+                            push_failed = true;
+                        }
+                    }
+                    // 推流失败后不再送音频：丢弃帧只为感知通道关闭
+                    Some(_) => {}
+                    // 帧通道关闭：才 finish()，此后只把识别事件送完
+                    None => {
+                        finished = true;
+                        let _ = stream.finish().await;
+                    }
                 }
             }
-            Ok(None) => {
-                // 识别中断·流异常结束（#12）：事件源关闭却没等到 Ended
-                log::error!("识别流异常结束（未收到 Ended 信号）");
-                break;
+            // 识别事件转发；Ended = 正常收尾退出，None = 流异常结束退出
+            event = stream.next_event() => {
+                match event {
+                    Some(event) => {
+                        let ended = matches!(event, AsrEvent::Ended);
+                        let _ = cmd_tx.send(ManagerCmd::Asr(event)).await;
+                        if ended {
+                            break;
+                        }
+                    }
+                    None => {
+                        // 识别中断·流异常结束（#12）：事件源关闭却没等到 Ended
+                        log::error!("识别流异常结束（未收到 Ended 信号）");
+                        break;
+                    }
+                }
             }
-            Err(_) => {}
         }
     }
 

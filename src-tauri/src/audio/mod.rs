@@ -3,8 +3,9 @@ pub mod cpal_capture;
 pub mod resample;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
+
+use tokio::sync::mpsc;
 
 // 音频错误
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,11 +43,13 @@ pub struct CaptureOptions {
 }
 
 // 音频采集器
+// 帧通道为 tokio 有界通道（#11 事件驱动）：采集线程只允许 try_send 非阻塞投递，
+// 严禁 blocking_send/block_on——实时音频线程绝不能阻塞
 pub trait AudioCapture: Send + Sync {
     fn name(&self) -> &'static str;
     fn start(
         &self,
-        tx: SyncSender<AudioFrame>,
+        tx: mpsc::Sender<AudioFrame>,
         options: &CaptureOptions,
     ) -> Result<Box<dyn CaptureHandle>, AudioError>;
 }
@@ -111,7 +114,7 @@ impl AudioCapture for MockAudioCapture {
 
     fn start(
         &self,
-        tx: SyncSender<AudioFrame>,
+        tx: mpsc::Sender<AudioFrame>,
         _options: &CaptureOptions,
     ) -> Result<Box<dyn CaptureHandle>, AudioError> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -135,10 +138,13 @@ impl AudioCapture for MockAudioCapture {
                     captured_at_ms: tick * interval,
                     dropped_total_ms: 0,
                 };
-                if tx.send(frame).is_err() {
-                    break;
-                }
                 tick += 1;
+                // 与 cpal 回调同纪律：try_send 非阻塞，队列满丢帧、通道关退出
+                match tx.try_send(frame) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
                 std::thread::sleep(std::time::Duration::from_millis(interval));
             }
         });
@@ -149,7 +155,6 @@ impl AudioCapture for MockAudioCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::sync_channel;
     use std::time::Duration;
 
     #[test]
@@ -157,9 +162,20 @@ mod tests {
         let capture = MockAudioCapture {
             frame_interval_ms: 5,
         };
-        let (tx, rx) = sync_channel(8);
+        let (tx, mut rx) = mpsc::channel(8);
         let mut handle = capture.start(tx, &CaptureOptions::default()).unwrap();
-        let frame = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // tokio 通道没有 recv_timeout：按截止时间轮询 try_recv
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let frame = loop {
+            match rx.try_recv() {
+                Ok(frame) => break frame,
+                Err(e) if std::time::Instant::now() < deadline => {
+                    let _ = e;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("2 秒内未收到音频帧：{e:?}"),
+            }
+        };
         assert_eq!(frame.sample_rate, 16000);
         assert_eq!(frame.channels, 1);
         assert!(!frame.pcm_s16le.is_empty());
