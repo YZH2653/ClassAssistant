@@ -16,11 +16,23 @@ fn join_err(e: tokio::task::JoinError) -> AppError {
     AppError::new(ErrorScope::Storage, format!("后台文件任务失败：{e}"))
 }
 
-// 在阻塞线程上读配置（文件 IO 不占用异步执行器）
-async fn load_settings(store: ConfigStore) -> Result<AppSettings, AppError> {
-    tokio::task::spawn_blocking(move || store.load())
+// 在阻塞线程上读配置（文件 IO 不占用异步执行器）；
+// 运行期发现配置损坏/密钥无法解密时警告进日志并推送前端（C4，与启动路径一致）
+async fn load_settings(
+    store: ConfigStore,
+    app: tauri::AppHandle,
+) -> Result<AppSettings, AppError> {
+    tokio::task::spawn_blocking(move || store.load_with_warning())
         .await
         .map_err(join_err)
+        .map(|(settings, warnings)| {
+            for message in warnings {
+                // 警告文案不含 API 密钥（备份文件名/解密提示），可入日志
+                log::warn!("配置加载警告：{message}");
+                crate::ipc::events::emit_storage_warning(&app, &message);
+            }
+            settings
+        })
 }
 
 // 应用信息
@@ -53,9 +65,10 @@ pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
 #[tauri::command]
 pub async fn start_class(
     state: State<'_, AppState>,
+    app: tauri::AppHandle,
     title: Option<String>,
 ) -> Result<SessionDetail, AppError> {
-    let settings = load_settings(state.config_store.clone()).await?;
+    let settings = load_settings(state.config_store.clone(), app).await?;
     if settings.asr.provider == ProviderKind::Mimo && settings.asr.api_key.trim().is_empty() {
         return Err(AppError::new(
             ErrorScope::Session,
@@ -123,7 +136,7 @@ pub async fn get_settings(
     for message in pending {
         crate::ipc::events::emit_storage_warning(&app, &message);
     }
-    load_settings(state.config_store.clone()).await
+    load_settings(state.config_store.clone(), app).await
 }
 
 // 最近一次总结（复位误触后仍可复制）
@@ -159,9 +172,10 @@ pub async fn save_settings(
 #[tauri::command]
 pub async fn test_provider_connection(
     state: State<'_, AppState>,
+    app: tauri::AppHandle,
     kind: String,
 ) -> Result<TestResult, AppError> {
-    let settings = load_settings(state.config_store.clone()).await?;
+    let settings = load_settings(state.config_store.clone(), app).await?;
     let config = match kind.as_str() {
         "asr" => settings.asr,
         "summarizer" => settings.summarizer,

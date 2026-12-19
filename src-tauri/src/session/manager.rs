@@ -45,16 +45,27 @@ pub enum ManagerCmd {
     Reset {
         resp: oneshot::Sender<Result<(), AppError>>,
     },
-    Asr(AsrEvent),
+    Asr {
+        session_id: String,
+        event: AsrEvent,
+    },
     // ASR 管线结束（此前事件已全部入队），触发定稿统计
     AsrDone {
         session_id: String,
     },
+    // 下课后收尾兜底定时器（C2/T2）：gen 与当前等待代数不符的过期定时器忽略
+    FinalizeTimeout {
+        session_id: String,
+        gen: u64,
+    },
     Level {
+        session_id: String,
         level: f32,
     },
     // 采集侧累计丢帧越过告警阈值（丢帧可见 #5）
-    AudioDropped,
+    AudioDropped {
+        session_id: String,
+    },
     SummaryDone(Result<SummaryResult, SummaryError>),
 }
 
@@ -130,6 +141,10 @@ fn stopped() -> AppError {
     AppError::new(ErrorScope::Session, "会话服务已停止")
 }
 
+// 下课后收尾兜底窗口（C2/T2）：覆盖 MiMo 尾段一次完整 HTTP 转写（常见 4~8 秒）
+// 与 FunASR 收尾链路预算；识别活动会顺延窗口，仅「持续静默」超窗才兜底定稿
+const FINALIZE_FALLBACK: std::time::Duration = std::time::Duration::from_secs(8);
+
 fn store_err(e: StoreError) -> AppError {
     AppError::new(ErrorScope::Storage, e.0)
 }
@@ -144,6 +159,8 @@ struct SessionCtx {
     asr_done: bool,
     // 是否已定稿（统计/落盘/发起总结只做一次）
     finalized: bool,
+    // 收尾兜底定时器代数（C2/T2）：识别活动会顺延窗口，旧代定时器一律忽略
+    fallback_gen: u64,
 }
 
 struct Actor {
@@ -177,11 +194,22 @@ impl Actor {
                 ManagerCmd::Reset { resp } => {
                     let _ = resp.send(self.handle_reset());
                 }
-                ManagerCmd::Asr(event) => self.handle_asr(event),
+                ManagerCmd::Asr { session_id, event } => self.handle_asr(session_id, event),
                 ManagerCmd::AsrDone { session_id } => self.handle_asr_done(session_id),
-                ManagerCmd::Level { level } => self.handle_level(level),
-                ManagerCmd::AudioDropped => {
-                    self.emit_error(ErrorScope::Audio, "音频积压，可能丢失内容".to_string())
+                ManagerCmd::FinalizeTimeout { session_id, gen } => {
+                    self.handle_finalize_timeout(session_id, gen)
+                }
+                ManagerCmd::Level { session_id, level } => self.handle_level(session_id, level),
+                ManagerCmd::AudioDropped { session_id } => {
+                    // 丢帧告警只属于对应会话（C1/T1）：旧会话滞后的告警不打扰新会话
+                    let is_current = self
+                        .ctx
+                        .as_ref()
+                        .map(|c| c.meta.id == session_id)
+                        .unwrap_or(false);
+                    if is_current {
+                        self.emit_error(ErrorScope::Audio, "音频积压，可能丢失内容".to_string());
+                    }
                 }
                 ManagerCmd::SummaryDone(result) => self.handle_summary(result),
             }
@@ -280,6 +308,7 @@ impl Actor {
             started: Instant::now(),
             asr_done: false,
             finalized: false,
+            fallback_gen: 0,
         });
         self.emit_state(SessionStatus::Recording, None);
         Ok(self.detail().expect("刚创建的会话必然存在"))
@@ -309,8 +338,12 @@ impl Actor {
             // ASR 管线已提前收尾（连接中断等），立即定稿
             self.finalize_session();
         } else {
-            // 等 ASR 尾段事件（FunASR 结束帧后约 2 秒收尾定稿）入队处理完再定稿；
-            // 4 秒兜底：worker 挂死时也要出总结（#8）
+            // 等 ASR 尾段事件入队处理完再定稿（AsrDone FIFO 保证尾段先于定稿被处理）。
+            // 尾段时延预算（C2/T2）：MiMo 的尾段是 finish() 之后一次完整 HTTP 转写
+            //（教室 Wi-Fi 常见 4~8 秒，流式 Partial 期间仍在产生活动）；FunASR 收尾链路
+            // chunk/END_FRAME 发送 + drain 合计也在这量级。8 秒兜底覆盖静默窗口，
+            // 且识别活动会顺延窗口（见 rearm_finalize_fallback）；worker 彻底挂死时
+            // 8 秒无任何活动即兜底出总结（#8）
             // 等待期间推「等待定稿」阶段，让等待可解释（#8）
             let Some(ctx) = self.ctx.as_ref() else {
                 return Ok(self.snapshot());
@@ -321,16 +354,53 @@ impl Actor {
                 stage: "finalizing".to_string(),
                 percent: Some(0),
             }));
-            let cmd_tx = self.cmd_tx.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-                let _ = cmd_tx
-                    .send(ManagerCmd::AsrDone { session_id })
-                    .await;
-            });
+            self.arm_finalize_fallback();
         }
 
         Ok(self.snapshot())
+    }
+
+    // 收尾兜底定时器（C2/T2）：8 秒无识别活动才触发定稿；
+    // 每次识别活动重置窗口（gen 递增使旧定时器失效），尾段慢到也不被抢先定稿
+    fn arm_finalize_fallback(&mut self) {
+        let Some(ctx) = self.ctx.as_mut() else {
+            return;
+        };
+        ctx.fallback_gen += 1;
+        let gen = ctx.fallback_gen;
+        let session_id = ctx.meta.id.clone();
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(FINALIZE_FALLBACK).await;
+            let _ = cmd_tx
+                .send(ManagerCmd::FinalizeTimeout { session_id, gen })
+                .await;
+        });
+    }
+
+    // 识别活动证明管线仍在收尾，顺延兜底窗口（仅下课后等待定稿期间）
+    fn rearm_finalize_fallback(&mut self) {
+        let Some(ctx) = self.ctx.as_ref() else {
+            return;
+        };
+        if ctx.meta.status != SessionStatus::Summarizing || ctx.asr_done || ctx.finalized {
+            return;
+        }
+        self.arm_finalize_fallback();
+    }
+
+    // 兜底定时器到点（C2/T2）：会话不符/代数过期的定时器一律忽略
+    fn handle_finalize_timeout(&mut self, session_id: String, gen: u64) {
+        {
+            let Some(ctx) = self.ctx.as_mut() else {
+                return;
+            };
+            if ctx.meta.id != session_id || ctx.fallback_gen != gen {
+                return;
+            }
+            ctx.asr_done = true;
+        }
+        self.finalize_session();
     }
 
     // ASR 管线收尾完成（尾段事件已全部入队，FIFO 保证先于本命令处理）
@@ -422,10 +492,17 @@ impl Actor {
         Ok(())
     }
 
-    fn handle_asr(&mut self, event: AsrEvent) {
-        let Some(session_id) = self.ctx.as_ref().map(|c| c.meta.id.clone()) else {
-            return;
-        };
+    fn handle_asr(&mut self, session_id: String, event: AsrEvent) {
+        // 会话归属校验（C1/T1）：事件一律带 pipeline 启动时的会话 id，
+        // 旧会话滞后的 Segment/Ended/… 一概丢弃，绝不能污染新会话的收尾标记与转写
+        {
+            let Some(ctx) = self.ctx.as_ref() else {
+                return;
+            };
+            if ctx.meta.id != session_id {
+                return;
+            }
+        }
         match event {
             AsrEvent::Partial { text, start_ms } => {
                 self.emit(UiEvent::Partial(AsrPartialEvent {
@@ -471,12 +548,20 @@ impl Actor {
                 self.finalize_session();
             }
         }
+        // 识别活动证明管线还活着：顺延收尾兜底窗口（C2/T2）
+        self.rearm_finalize_fallback();
     }
 
-    fn handle_level(&mut self, level: f32) {
-        let Some(session_id) = self.ctx.as_ref().map(|c| c.meta.id.clone()) else {
+    fn handle_level(&mut self, session_id: String, level: f32) {
+        // 电平事件同样带会话归属（C1/T1）：旧会话的滞留事件不冒充新会话
+        let is_current = self
+            .ctx
+            .as_ref()
+            .map(|c| c.meta.id == session_id)
+            .unwrap_or(false);
+        if !is_current {
             return;
-        };
+        }
         self.emit(UiEvent::Level(AudioLevelEvent {
             session_id,
             level,
@@ -498,6 +583,19 @@ impl Actor {
                     self.fail_meta(ErrorScope::Summary, &e.message);
                     return;
                 }
+                // 先写 summary.md：写盘失败则整体按失败收尾，绝不留下
+                // 「meta 已完成但 summary.md 没写」（#6 / C3）
+                if let Err(e) = self.store.write_summary(&id, &res.markdown) {
+                    // 状态机已接受 SummarizeOk（Completed 不可回退，状态机模块保持不动），
+                    // 尽力补 Fail 后以 meta/UI 的 Error 为准，不得推送完成
+                    let _ = self.machine.handle(SessionEvent::Fail);
+                    self.fail_meta(ErrorScope::Storage, &e.0);
+                    return;
+                }
+                // 留存最近一次总结（复位误触后仍可复制）；失败只提示，不影响主流程
+                if let Err(e) = self.store.write_last_summary(&res.markdown) {
+                    self.emit_error(ErrorScope::Storage, e.0);
+                }
                 let meta = {
                     let Some(ctx) = self.ctx.as_mut() else {
                         return;
@@ -506,15 +604,11 @@ impl Actor {
                     ctx.meta.summary_generated_at = Some(res.generated_at.clone());
                     ctx.meta.clone()
                 };
-                if let Err(e) = self.store.write_summary(&id, &res.markdown) {
-                    self.emit_error(ErrorScope::Storage, e.0);
-                }
-                // 留存最近一次总结（复位误触后仍可复制）
-                if let Err(e) = self.store.write_last_summary(&res.markdown) {
-                    self.emit_error(ErrorScope::Storage, e.0);
-                }
                 if let Err(e) = self.store.write_meta(&meta) {
-                    self.emit_error(ErrorScope::Storage, e.0);
+                    // meta 落盘失败同样不得推送完成（UI Completed、磁盘停 Summarizing 是同类不一致，C3）
+                    let _ = self.machine.handle(SessionEvent::Fail);
+                    self.fail_meta(ErrorScope::Storage, &e.0);
+                    return;
                 }
                 self.summary = Some(res.markdown.clone());
                 self.emit(UiEvent::SummaryReady(SummaryReadyEvent {
@@ -542,9 +636,12 @@ impl Actor {
 
     // 总结失败/状态机拒绝时的统一收尾（#6）：meta 置 Error 落盘，磁盘/界面/状态机一致
     fn fail_meta(&mut self, scope: ErrorScope, reason: &str) {
+        // meta.error 会长期留存在 meta.json（用户打包排障会带走）：
+        // 第三方错误原文可能回显密钥，必须脱敏后落盘（S1 / 安全红线）
+        let reason = redact_secrets(reason);
         if let Some(ctx) = self.ctx.as_mut() {
             ctx.meta.status = SessionStatus::Error;
-            ctx.meta.error = Some(reason.to_string());
+            ctx.meta.error = Some(reason.clone());
         }
         if let Some(ctx) = self.ctx.as_ref() {
             let meta = ctx.meta.clone();
@@ -553,13 +650,14 @@ impl Actor {
             }
             self.emit_state(SessionStatus::Error, None);
         }
-        self.emit_error(scope, reason.to_string());
+        self.emit_error(scope, reason);
     }
 
     fn emit_error(&self, scope: ErrorScope, message: String) {
+        // 错误信息脱敏（S1 / 安全红线）：第三方错误原文（含 HTTP 响应体）不原样推给界面
         self.emit(UiEvent::Error(AppErrorEvent {
             scope: format!("{scope:?}").to_lowercase(),
-            message,
+            message: redact_secrets(&message),
             recoverable: true,
         }));
     }
@@ -630,7 +728,10 @@ async fn run_pipeline(
             // 识别中断·流启动失败（#12）：在源头记日志（handle_asr 那条可能因 ctx 未就绪被丢）
             log::error!("识别流启动失败：{}", redact_secrets(&e.0));
             let _ = cmd_tx
-                .send(ManagerCmd::Asr(AsrEvent::Error { message: e.0 }))
+                .send(ManagerCmd::Asr {
+                    session_id: session_id.clone(),
+                    event: AsrEvent::Error { message: e.0 },
+                })
                 .await;
             let _ = cmd_tx.send(ManagerCmd::AsrDone { session_id }).await;
             return;
@@ -654,7 +755,9 @@ async fn run_pipeline(
                     Some(frame) if !push_failed => {
                         // 丢帧可见（#5）：累计丢帧每再增 1 秒告警一次
                         if drop_alert.should_alert(frame.dropped_total_ms) {
-                            let _ = cmd_tx.try_send(ManagerCmd::AudioDropped);
+                            let _ = cmd_tx.try_send(ManagerCmd::AudioDropped {
+                                session_id: session_id.clone(),
+                            });
                         }
                         let peak = crate::audio::peak_of_pcm(&frame.pcm_s16le);
                         if peak > max_peak {
@@ -662,7 +765,10 @@ async fn run_pipeline(
                         }
                         if last_level.elapsed().as_millis() >= 200 {
                             last_level = std::time::Instant::now();
-                            let _ = cmd_tx.try_send(ManagerCmd::Level { level: peak });
+                            let _ = cmd_tx.try_send(ManagerCmd::Level {
+                                session_id: session_id.clone(),
+                                level: peak,
+                            });
                         }
                         if stream.push_audio(frame).await.is_err() {
                             // 识别中断·推流失败（#12）：不再送音频，但继续把事件送完
@@ -684,7 +790,12 @@ async fn run_pipeline(
                 match event {
                     Some(event) => {
                         let ended = matches!(event, AsrEvent::Ended);
-                        let _ = cmd_tx.send(ManagerCmd::Asr(event)).await;
+                        let _ = cmd_tx
+                            .send(ManagerCmd::Asr {
+                                session_id: session_id.clone(),
+                                event,
+                            })
+                            .await;
                         if ended {
                             break;
                         }
@@ -701,9 +812,12 @@ async fn run_pipeline(
 
     if max_peak < 0.01 {
         let _ = cmd_tx
-            .send(ManagerCmd::Asr(AsrEvent::Error {
-                message: "未检测到麦克风声音，请检查录音设备与系统音量".to_string(),
-            }))
+            .send(ManagerCmd::Asr {
+                session_id: session_id.clone(),
+                event: AsrEvent::Error {
+                    message: "未检测到麦克风声音，请检查录音设备与系统音量".to_string(),
+                },
+            })
             .await;
     }
     // 通知会话管理器：ASR 事件已全部入队（FIFO 保证尾段先被处理），可以定稿
@@ -825,6 +939,99 @@ mod tests {
                 finish_tx: Some(fin_tx),
             }))
         }
+    }
+
+    // 手动控制事件的 ASR Provider（测试专用）：外部经 Sender 推事件，模拟尾段迟到
+    struct ManualProvider {
+        rx: std::sync::Mutex<Option<mpsc::Receiver<AsrEvent>>>,
+    }
+
+    struct ManualStream {
+        rx: mpsc::Receiver<AsrEvent>,
+    }
+
+    #[async_trait::async_trait]
+    impl AsrStream for ManualStream {
+        async fn push_audio(&mut self, _frame: AudioFrame) -> Result<(), AsrError> {
+            Ok(())
+        }
+
+        async fn finish(&mut self) -> Result<(), AsrError> {
+            Ok(())
+        }
+
+        async fn next_event(&mut self) -> Option<AsrEvent> {
+            self.rx.recv().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AsrProvider for ManualProvider {
+        fn name(&self) -> &'static str {
+            "manual-mock"
+        }
+
+        async fn start(&self, _cfg: AsrConfig) -> Result<Box<dyn AsrStream>, AsrError> {
+            let rx = self
+                .rx
+                .lock()
+                .unwrap()
+                .take()
+                .expect("ManualProvider 只支持一次 start");
+            Ok(Box::new(ManualStream { rx }))
+        }
+    }
+
+    fn manual_provider() -> (Arc<ManualProvider>, mpsc::Sender<AsrEvent>) {
+        let (tx, rx) = mpsc::channel(64);
+        (
+            Arc::new(ManualProvider {
+                rx: std::sync::Mutex::new(Some(rx)),
+            }),
+            tx,
+        )
+    }
+
+    // 静默采集（虚拟时间测试用）：不产帧，stop 即关帧通道
+    struct SilentCapture;
+
+    struct SilentHandle(Option<std::sync::mpsc::Sender<()>>);
+
+    impl CaptureHandle for SilentHandle {
+        fn stop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl AudioCapture for SilentCapture {
+        fn name(&self) -> &'static str {
+            "silent"
+        }
+
+        fn start(
+            &self,
+            tx: mpsc::Sender<AudioFrame>,
+            _options: &CaptureOptions,
+        ) -> Result<Box<dyn CaptureHandle>, crate::audio::AudioError> {
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _tx = tx; // 线程退出即关闭帧通道
+                let _ = stop_rx.recv();
+            });
+            Ok(Box::new(SilentHandle(Some(stop_tx))))
+        }
+    }
+
+    fn manual_providers() -> (SharedProviders, mpsc::Sender<AsrEvent>) {
+        let (asr, asr_tx) = manual_provider();
+        let providers = Arc::new(std::sync::RwLock::new(Arc::new(Providers {
+            capture: Arc::new(SilentCapture),
+            asr,
+            summarizer: Arc::new(MockSummarizer::fast()),
+        })));
+        (providers, asr_tx)
     }
 
     #[tokio::test]
@@ -1153,7 +1360,7 @@ mod tests {
             let mut cmd_rx = cmd_rx;
             let mut alerts = 0;
             while let Some(cmd) = cmd_rx.recv().await {
-                if matches!(cmd, ManagerCmd::AudioDropped) {
+                if matches!(cmd, ManagerCmd::AudioDropped { .. }) {
                     alerts += 1;
                 }
             }
@@ -1174,5 +1381,373 @@ mod tests {
     async fn backlog_frames_emit_error_per_threshold_crossing() {
         let alerts = run_pump_with_dropped(&[0, 900, 1100, 2100]).await;
         assert_eq!(alerts, 2, "两次跨过 1000ms 增量应各告警一次");
+    }
+
+    // ---- 会话归属校验（C1/T1）----
+
+    async fn wait_segments(manager: &SessionManager, want: usize) {
+        for _ in 0..200 {
+            if let Some(detail) = manager.get().await {
+                if detail.segments.len() >= want {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("转写段落未达到 {want} 段");
+    }
+
+    async fn wait_status(manager: &SessionManager, want: SessionStatus) -> SessionMeta {
+        for _ in 0..400 {
+            if let Some(detail) = manager.get().await {
+                if detail.snapshot.meta.status == want {
+                    return detail.snapshot.meta;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("会话状态未达到 {want:?}");
+    }
+
+    fn seg(text: &str) -> AsrEvent {
+        AsrEvent::Segment {
+            text: text.to_string(),
+            start_ms: 0,
+            end_ms: 100,
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_session_events_cannot_pollute_new_session() {
+        let root = std::env::temp_dir().join(format!("ca_stale_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let (providers, asr_tx) = manual_providers();
+        let (sink, _events) = mpsc::unbounded_channel();
+        let (manager, actor) =
+            SessionManager::create(providers, Arc::new(FsSessionStore::new(&root)), sink);
+        tokio::spawn(actor);
+
+        manager
+            .start(Some("会话B".into()), CaptureOptions::default())
+            .await
+            .unwrap();
+
+        // 上一会话 A 的迟到事件（会话归属不符）：Ended/Segment 必须整条丢弃，
+        // 不得置 B 的 asr_done、不得混入 B 的转写（C1/T1）
+        manager
+            .tx
+            .send(ManagerCmd::Asr {
+                session_id: "stale-A".to_string(),
+                event: AsrEvent::Ended,
+            })
+            .await
+            .unwrap();
+        manager
+            .tx
+            .send(ManagerCmd::Asr {
+                session_id: "stale-A".to_string(),
+                event: seg("陈旧句子。"),
+            })
+            .await
+            .unwrap();
+
+        asr_tx.send(seg("第一句。")).await.unwrap();
+        wait_segments(&manager, 1).await;
+        manager.end().await.unwrap();
+
+        // 下课后再次注入迟到 Ended（T1：B 已 Summarizing，不得抢跑定稿）
+        manager
+            .tx
+            .send(ManagerCmd::Asr {
+                session_id: "stale-A".to_string(),
+                event: AsrEvent::Ended,
+            })
+            .await
+            .unwrap();
+
+        // B 自己的尾段 + 收尾（FIFO：尾段先于 AsrDone 处理）
+        asr_tx.send(seg("末句定稿。")).await.unwrap();
+        asr_tx.send(AsrEvent::Ended).await.unwrap();
+
+        let meta = wait_status(&manager, SessionStatus::Completed).await;
+        assert_eq!(meta.segment_count, 2, "尾段应计入统计，陈旧段不得计入");
+        let dir = std::path::PathBuf::from(
+            manager
+                .get()
+                .await
+                .unwrap()
+                .snapshot
+                .data_dir
+                .unwrap()
+                .to_string(),
+        );
+        let transcript = std::fs::read_to_string(dir.join("transcript.md")).unwrap();
+        assert!(transcript.contains("末句定稿。"));
+        assert!(!transcript.contains("陈旧句子"), "陈旧段不得混入 transcript：{transcript}");
+        let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert!(summary.contains("末句定稿。"));
+        assert!(!summary.contains("陈旧句子"), "陈旧段不得混入 summary：{summary}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stale_finalize_timeout_and_asr_done_are_ignored() {
+        let root = std::env::temp_dir().join(format!("ca_timeout_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let (providers, asr_tx) = manual_providers();
+        let (sink, _events) = mpsc::unbounded_channel();
+        let (manager, actor) =
+            SessionManager::create(providers, Arc::new(FsSessionStore::new(&root)), sink);
+        tokio::spawn(actor);
+
+        let detail = manager
+            .start(Some("过期定时器".into()), CaptureOptions::default())
+            .await
+            .unwrap();
+        let sid = detail.snapshot.meta.id.clone();
+        asr_tx.send(seg("第一句。")).await.unwrap();
+        wait_segments(&manager, 1).await;
+        manager.end().await.unwrap();
+
+        // 过期代数的兜底定时器（顺延前的旧定时器）不得触发定稿（C2/T2）
+        manager
+            .tx
+            .send(ManagerCmd::FinalizeTimeout {
+                session_id: sid.clone(),
+                gen: 0,
+            })
+            .await
+            .unwrap();
+        // 旧会话的 AsrDone 同样忽略（既有过滤保持）
+        manager
+            .tx
+            .send(ManagerCmd::AsrDone {
+                session_id: "stale-A".to_string(),
+            })
+            .await
+            .unwrap();
+
+        // 尾段照常到达并计入
+        asr_tx.send(seg("末句定稿。")).await.unwrap();
+        asr_tx.send(AsrEvent::Ended).await.unwrap();
+
+        let meta = wait_status(&manager, SessionStatus::Completed).await;
+        assert_eq!(meta.segment_count, 2, "过期定时器不得截断尾段");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- 收尾兜底窗口（C2/T2）----
+
+    #[tokio::test]
+    async fn slow_tail_within_budget_reaches_summary() {
+        // 虚拟时间：尾段 5 秒后才到（MiMo 尾段一次完整 HTTP 转写常见 4~8 秒），
+        // 旧 4s 兜底会截断、8s 预算内必须完整进总结（C2/T2）
+        tokio::time::pause();
+        let root = std::env::temp_dir().join(format!("ca_slow_tail_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let (providers, asr_tx) = manual_providers();
+        let (sink, _events) = mpsc::unbounded_channel();
+        let (manager, actor) =
+            SessionManager::create(providers, Arc::new(FsSessionStore::new(&root)), sink);
+        tokio::spawn(actor);
+
+        manager
+            .start(Some("慢尾段".into()), CaptureOptions::default())
+            .await
+            .unwrap();
+        asr_tx.send(seg("第一句。")).await.unwrap();
+        wait_segments(&manager, 1).await;
+        manager.end().await.unwrap();
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        asr_tx.send(seg("末句定稿。")).await.unwrap();
+        asr_tx.send(AsrEvent::Ended).await.unwrap();
+
+        let meta = wait_status(&manager, SessionStatus::Completed).await;
+        assert_eq!(meta.segment_count, 2, "5 秒尾段仍须计入（8s 预算内不得截断）");
+        let dir = std::path::PathBuf::from(
+            manager
+                .get()
+                .await
+                .unwrap()
+                .snapshot
+                .data_dir
+                .unwrap()
+                .to_string(),
+        );
+        let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert!(summary.contains("末句定稿。"), "5 秒尾段必须进总结");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn finalize_fallback_rearms_on_asr_activity() {
+        // 虚拟时间：静默 7 秒后一条 Partial 证明管线仍在收尾 → 兜底窗口顺延；
+        // 总静默 11 秒（> 原 8 秒窗）后尾段仍须完整定稿（C2/T2）
+        tokio::time::pause();
+        let root = std::env::temp_dir().join(format!("ca_rearm_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let (providers, asr_tx) = manual_providers();
+        let (sink, _events) = mpsc::unbounded_channel();
+        let (manager, actor) =
+            SessionManager::create(providers, Arc::new(FsSessionStore::new(&root)), sink);
+        tokio::spawn(actor);
+
+        manager
+            .start(Some("顺延窗口".into()), CaptureOptions::default())
+            .await
+            .unwrap();
+        asr_tx.send(seg("第一句。")).await.unwrap();
+        wait_segments(&manager, 1).await;
+        manager.end().await.unwrap();
+
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        asr_tx
+            .send(AsrEvent::Partial {
+                text: "还在讲".to_string(),
+                start_ms: 900,
+            })
+            .await
+            .unwrap();
+        // 越过原 8 秒窗（t=8 时旧定时器到点，须因代数过期被忽略）
+        tokio::time::sleep(Duration::from_secs(4)).await;
+
+        asr_tx.send(seg("末句定稿。")).await.unwrap();
+        asr_tx.send(AsrEvent::Ended).await.unwrap();
+
+        let meta = wait_status(&manager, SessionStatus::Completed).await;
+        assert_eq!(meta.segment_count, 2, "识别活动应顺延兜底窗口，尾段不得被截断");
+        let dir = std::path::PathBuf::from(
+            manager
+                .get()
+                .await
+                .unwrap()
+                .snapshot
+                .data_dir
+                .unwrap()
+                .to_string(),
+        );
+        let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert!(summary.contains("末句定稿。"), "顺延后尾段必须进总结");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- 写盘失败不得报完成（C3）----
+
+    #[tokio::test]
+    async fn summary_write_failure_marks_error_without_completed() {
+        let root = std::env::temp_dir().join(format!("ca_write_fail_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let (manager, actor) =
+            SessionManager::create(fast_providers(), Arc::new(FsSessionStore::new(&root)), sink);
+        tokio::spawn(actor);
+
+        let detail = manager
+            .start(Some("写盘失败".into()), CaptureOptions::default())
+            .await
+            .unwrap();
+        let dir = std::path::PathBuf::from(detail.snapshot.data_dir.unwrap().to_string());
+        // summary.md 位置放同名目录 → write_summary 必失败（磁盘满/权限异常的等价情形）
+        std::fs::create_dir_all(dir.join("summary.md")).unwrap();
+
+        manager.end().await.unwrap();
+
+        let meta = wait_status(&manager, SessionStatus::Error).await;
+        assert!(
+            meta.error.as_deref().is_some_and(|e| !e.is_empty()),
+            "写盘失败应记入 meta.error"
+        );
+        let disk_meta: SessionMeta =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(
+            disk_meta.status,
+            SessionStatus::Error,
+            "meta 不得落为 Completed"
+        );
+        assert!(
+            !dir.join("summary.md").is_file(),
+            "summary.md 未写成文件（此处为占位目录）"
+        );
+
+        let mut saw_ready = false;
+        let mut saw_completed = false;
+        let mut saw_error = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                UiEvent::SummaryReady(_) => saw_ready = true,
+                UiEvent::State(ev) if ev.status == SessionStatus::Completed => saw_completed = true,
+                UiEvent::Error(_) => saw_error = true,
+                _ => {}
+            }
+        }
+        assert!(!saw_ready, "写盘失败不得推送 SummaryReady");
+        assert!(!saw_completed, "写盘失败不得推送 Completed");
+        assert!(saw_error, "写盘失败应推送错误提示");
+    }
+
+    // ---- 错误信息脱敏（S1）----
+
+    #[tokio::test]
+    async fn secret_in_error_is_redacted_on_ui_and_meta() {
+        let root = std::env::temp_dir().join(format!("ca_redact_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let (manager, actor) =
+            SessionManager::create(fast_providers(), Arc::new(FsSessionStore::new(&root)), sink);
+        tokio::spawn(actor);
+
+        let detail = manager
+            .start(Some("密钥脱敏".into()), CaptureOptions::default())
+            .await
+            .unwrap();
+        let dir = std::path::PathBuf::from(detail.snapshot.data_dir.unwrap().to_string());
+
+        // 模拟第三方错误回显密钥（OpenAI 兼容接口常见）
+        manager
+            .tx
+            .send(ManagerCmd::SummaryDone(Err(SummaryError(
+                "接口返回 401：Incorrect API key provided: sk-secret123XYZ".to_string(),
+            ))))
+            .await
+            .unwrap();
+
+        let meta = wait_status(&manager, SessionStatus::Error).await;
+        let err = meta.error.as_deref().unwrap_or_default();
+        assert!(err.contains("[已脱敏]"), "meta.error 应脱敏：{err}");
+        assert!(!err.contains("sk-secret123XYZ"), "meta.error 不得含明文密钥：{err}");
+        let disk_meta: SessionMeta =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+        let disk_err = disk_meta.error.as_deref().unwrap_or_default();
+        assert!(
+            !disk_err.contains("sk-secret123XYZ"),
+            "落盘 meta.error 不得含明文密钥：{disk_err}"
+        );
+
+        while let Ok(event) = events.try_recv() {
+            if let UiEvent::Error(err) = event {
+                assert!(
+                    !err.message.contains("sk-secret123XYZ"),
+                    "app:error 不得含明文密钥：{}",
+                    err.message
+                );
+            }
+        }
     }
 }

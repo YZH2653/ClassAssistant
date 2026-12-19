@@ -24,7 +24,8 @@ impl AppError {
     pub fn new(scope: ErrorScope, message: impl Into<String>) -> Self {
         Self {
             scope,
-            message: message.into(),
+            // 错误信息会被推到界面/写进 meta：统一脱敏（S1 / 安全红线）
+            message: redact_secrets(&message.into()),
             recoverable: true,
         }
     }
@@ -32,7 +33,7 @@ impl AppError {
     pub fn fatal(scope: ErrorScope, message: impl Into<String>) -> Self {
         Self {
             scope,
-            message: message.into(),
+            message: redact_secrets(&message.into()),
             recoverable: false,
         }
     }

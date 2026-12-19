@@ -37,6 +37,11 @@ tauri-plugin-log = "2"
 log = "0.4"
 
 
+# 测试专用：tokio 虚拟时间（tokio::time::pause）覆盖收尾兜底窗口时序（C2/T2）；
+# 只进 dev 依赖，发布构建不受影响
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
 codegen-units = 1

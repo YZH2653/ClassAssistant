@@ -22,7 +22,13 @@ impl ConfigStore {
 
     // 读配置；文件缺失或损坏时回退默认值（警告见 load_with_warning）
     pub fn load(&self) -> AppSettings {
-        self.load_with_warning().0
+        let (settings, warnings) = self.load_with_warning();
+        // 运行期 load 路径不再静默（C4）：损坏备份/坏密文置空也要留痕进日志
+        //（警告文案只含备份文件名与提示语，不含 API 密钥）
+        for message in &warnings {
+            log::warn!("配置加载警告：{message}");
+        }
+        settings
     }
 
     // 读配置并返回警告文案列表：配置损坏已备份、密钥无法解密

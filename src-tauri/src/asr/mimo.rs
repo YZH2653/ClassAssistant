@@ -194,6 +194,9 @@ async fn transcribe(
     if !response.status().is_success() {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
+        // 响应体可能回显密钥（如 "Incorrect API key provided: sk-…"）：
+        // 先脱敏再截断，密钥绝不进错误信息/日志/落盘（S1 / 安全红线）
+        let text = crate::error::redact_secrets(&text);
         return Err(AsrError(format!("接口返回 {status}：{}", truncate(&text, 200))));
     }
 

@@ -28,6 +28,45 @@ pub struct AudioFrame {
     pub dropped_total_ms: u64,
 }
 
+// ---- 帧载荷回收池（#4 / C5）----
+// 「打包字节流」的 Vec 随帧转移给消费端，若不回收则音频回调每帧都要重新 malloc。
+// 消费端 drop 帧时由 Drop 把载荷缓冲归还池中，采集回调取出复用——常态路径零堆分配。
+// 取/还均用 try_lock：锁被占用时退回系统分配/回收，实时音频线程绝不阻塞。
+const PAYLOAD_POOL_CAP: usize = 32;
+
+fn payload_pool() -> &'static std::sync::Mutex<Vec<Vec<u8>>> {
+    static POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+    &POOL
+}
+
+// 取一块载荷缓冲（池空则新分配）
+pub(crate) fn take_payload() -> Vec<u8> {
+    payload_pool()
+        .try_lock()
+        .ok()
+        .and_then(|mut pool| pool.pop())
+        .unwrap_or_default()
+}
+
+// 归还载荷缓冲：空缓冲（无堆分配）直接放行；池满则交给系统回收
+fn return_payload(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 {
+        return;
+    }
+    buf.clear();
+    if let Ok(mut pool) = payload_pool().try_lock() {
+        if pool.len() < PAYLOAD_POOL_CAP {
+            pool.push(buf);
+        }
+    }
+}
+
+impl Drop for AudioFrame {
+    fn drop(&mut self) {
+        return_payload(std::mem::take(&mut self.pcm_s16le));
+    }
+}
+
 // 采集句柄
 pub trait CaptureHandle: Send {
     fn stop(&mut self);

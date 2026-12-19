@@ -54,6 +54,7 @@
 | 2026-12-19 | v1.1.1.0 | 代码审查改进 Stage 3 时序组：#6 状态更新顺序（先过状态机再改 meta，拒绝则 meta 置 Error 落盘推送、不产生 summary.md）+ #7 Ended 分支双保险（识别收尾标记 + 幂等定稿，AsrDone 兜底不动）+ #8 等待可解释（兜底 8s→4s，新增 `finalizing` 阶段「正在等待最后一句定稿」与 `generating` 阶段区分文案）+ #9 标题转义（换行/#/控制字符清洗，空标题回退「未命名课程」，75 测试全绿 + npm run build 干净） | `18fe105` |
 | 2026-12-19 | v1.1.1.0 | 代码审查改进 Stage 4 工程组：#10 异步命令阻塞 IO 收敛（配置/存储同步读写全部包 `spawn_blocking`，`ConfigStore` 保持同步实现）+ #12 打包后文件日志（`tauri-plugin-log` 滚动写 `数据目录/logs/class-assistant.log`，识别中断/音频失败/总结失败三路故障 + cpal 流错误补日志，`redact_secrets` 脱敏绝不入密钥）+ #13 CI（`.github/workflows/ci.yml`，windows-latest MSVC，`cargo test --release` + `npm run build`，77 测试全绿） | `ff0f619` |
 | 2026-12-19 | v1.1.1.0 | 代码审查改进 Stage 5 事件驱动组：#11 ASR 泵循环 5ms 轮询改 `tokio::select!` 事件驱动（新帧/识别事件谁先到处理谁，一节课约 54 万次空唤醒降为纯事件唤醒）+ 帧通道改 `tokio::sync::mpsc` 有界通道（容量 256，采集线程 `try_send` 非阻塞、丢帧统计保留，删 std→tokio 中转线程），时序语义不变（push_failed 续收事件、帧关闭才 finish、AsrDone FIFO 定稿保留），LateTailProvider 尾段时序测试原样通过，77 测试全绿 | 本提交 |
+| 2026-12-19 | v1.1.1.0 | **Fix 阶段：代码复审确认的 8 处缺陷修复**（C1/T1 管线事件带会话归属、旧会话迟到事件整条丢弃；C2/T2 收尾兜底 4s→8s 且识别活动顺延窗口+过期定时器按代数忽略；C3 summary.md/meta 写盘失败不得报完成；C4 运行期配置损坏警告进日志+推送前端；C5 帧载荷回收池消除音频回调每帧堆分配；S1 错误信息/落盘 meta.error 全链路脱敏，第三方响应体先脱敏再截断），85 测试全绿 + npm run build 干净 | 本提交 |
 
 ## 三、进行中事项
 
@@ -105,3 +106,4 @@
 | 2026-12-19 | Stage 3 时序组落地：状态更新顺序修正、Ended 分支双保险、等待可解释（4s 兜底 + finalizing/generating 阶段文案）、标题转义 |
 | 2026-12-19 | Stage 4 工程组落地：异步命令阻塞 IO 收敛（spawn_blocking 包配置/存储读写）、打包后滚动文件日志（数据目录 logs/，故障三路 + cpal 流错误，日志密钥脱敏）、CI 持续集成（MSVC release 测试 + 前端构建） |
 | 2026-12-19 | Stage 5 事件驱动组落地：ASR 泵循环 5ms 轮询改 tokio::select! 事件驱动、帧通道改 tokio 有界通道（采集 try_send 非阻塞）；13 项审查改进全部完成 |
+| 2026-12-19 | Fix 阶段落地：复审确认的 8 处缺陷（C1/C2/C3/C4/C5/T1/T2/S1）全部修复——会话归属校验、兜底窗口 8s+顺延、写盘失败不报完成、运行期配置警告可见、帧载荷回收池、错误信息全链路脱敏 |

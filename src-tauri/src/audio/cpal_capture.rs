@@ -3,7 +3,7 @@
 // 建流策略（#3）：
 //   a) 设备支持范围含 16000Hz → 直接以 16kHz 建流（整条链路免重采样，同率直通）
 //   b) 否则默认配置 + 抗混叠重采样回退（rubato 低通，替换旧线性插值）
-// 回调内复用 scratch 缓冲（#4），队列满丢帧时累计丢帧毫秒随帧带给消费端（#5）。
+// 回调内复用 scratch 缓冲与帧载荷回收池（#4 / C5），队列满丢帧时累计丢帧毫秒随帧带给消费端（#5）。
 use std::sync::mpsc as std_mpsc;
 
 use tokio::sync::mpsc::{error::TrySendError, Sender};
@@ -298,8 +298,6 @@ struct FrameProcessor {
     mono: Vec<f32>,      // 单声道 f32
     resampled: Vec<f32>, // 重采样输出暂存
     mono_s16: Vec<i16>,  // 量化输出暂存
-    // 帧载荷缓冲（所有权随帧转移，try_send 失败时回收复用）
-    payload: Vec<u8>,
 }
 
 impl FrameProcessor {
@@ -325,7 +323,6 @@ impl FrameProcessor {
             mono: Vec::new(),
             resampled: Vec::new(),
             mono_s16: Vec::new(),
-            payload: Vec::new(),
         })
     }
 
@@ -391,8 +388,8 @@ impl FrameProcessor {
             apply_auto_gain(&mut self.mono_s16);
         }
 
-        // 打包 s16le：载荷 Vec 随帧转移，尽量复用已回收容量
-        let mut pcm = std::mem::take(&mut self.payload);
+        // 打包 s16le：载荷缓冲从回收池取用（池空才 malloc），帧被消费端 drop 后归还复用（#4 / C5）
+        let mut pcm = super::take_payload();
         pcm.clear();
         pcm.reserve(self.mono_s16.len() * 2);
         for sample in &self.mono_s16 {
@@ -408,13 +405,13 @@ impl FrameProcessor {
             dropped_total_ms: self.dropped_total_ms,
         };
         self.tick += duration_ms;
-        // 实时回调绝不能阻塞：try_send 非阻塞，满/关都丢帧并回收载荷
+        // 实时回调绝不能阻塞：try_send 非阻塞，满/关都丢帧；帧 drop 时载荷缓冲自动归还回收池
         match self.tx.try_send(frame) {
             Ok(()) => {}
             Err(TrySendError::Full(frame) | TrySendError::Closed(frame)) => {
-                // 队列满丢帧：累计丢帧时长（后续帧携带该累计值），并回收载荷缓冲
+                // 队列满丢帧：累计丢帧时长（后续帧携带该累计值）；drop(frame) 归还载荷缓冲
                 self.dropped_total_ms += duration_ms;
-                self.payload = frame.pcm_s16le;
+                drop(frame);
             }
         }
     }
@@ -521,5 +518,48 @@ mod tests {
             total += frame.pcm_s16le.len() / 2;
         }
         assert_eq!(total, 1600, "4800@48k 应重采样为 1600@16k");
+    }
+
+    // 帧载荷回收（#4 / C5）：帧 drop 归还缓冲后，下一帧复用同一块内存（重试抵让并行测试的偶然竞争）
+    #[test]
+    fn payload_buffer_is_recycled_after_frame_drop() {
+        let mut recycled = false;
+        for _ in 0..8 {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let mut proc = FrameProcessor::new(tx, 1, TARGET_RATE, false).unwrap();
+            proc.push_f32(&vec![0.2f32; 160]);
+            let frame = rx.try_recv().unwrap();
+            let ptr = frame.pcm_s16le.as_ptr();
+            drop(frame); // 消费端归还载荷缓冲
+            proc.push_f32(&vec![0.2f32; 160]);
+            let again = rx.try_recv().unwrap();
+            if again.pcm_s16le.as_ptr() == ptr {
+                recycled = true;
+                break;
+            }
+        }
+        assert!(recycled, "drop 后的载荷缓冲应回收复用，不应每帧重新分配");
+    }
+
+    // try_send 失败丢帧时载荷缓冲同样归还回收池，后续帧继续复用
+    #[test]
+    fn dropped_frame_payload_returns_to_pool() {
+        let mut recycled = false;
+        for _ in 0..8 {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let mut proc = FrameProcessor::new(tx, 1, TARGET_RATE, false).unwrap();
+            proc.push_f32(&vec![0.2f32; 160]); // 入队成功
+            proc.push_f32(&vec![0.2f32; 160]); // 队列满 → 丢帧，载荷归还回收池
+            let first = rx.try_recv().unwrap();
+            let ptr = first.pcm_s16le.as_ptr();
+            drop(first); // 归还第一帧载荷
+            proc.push_f32(&vec![0.2f32; 160]); // 复用回收池里的载荷
+            let third = rx.try_recv().unwrap();
+            if third.pcm_s16le.as_ptr() == ptr {
+                recycled = true;
+                break;
+            }
+        }
+        assert!(recycled, "丢帧/消费归还后的载荷缓冲应被后续帧复用");
     }
 }
