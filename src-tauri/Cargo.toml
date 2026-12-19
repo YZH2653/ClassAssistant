@@ -32,6 +32,7 @@ cpal = "0.15"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 # DPAPI 密钥加密（Win32 CryptProtectData / CryptUnprotectData）
 windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+rubato = "0.16"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

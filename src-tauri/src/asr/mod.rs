@@ -181,6 +181,7 @@ mod tests {
             sample_rate: 16000,
             channels: 1,
             captured_at_ms: 0,
+            dropped_total_ms: 0,
         }
     }
 

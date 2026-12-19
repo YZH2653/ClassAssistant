@@ -1,5 +1,6 @@
 // 音频采集抽象
 pub mod cpal_capture;
+pub mod resample;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -22,6 +23,8 @@ pub struct AudioFrame {
     pub sample_rate: u32,
     pub channels: u16,
     pub captured_at_ms: u64,
+    // 采集侧累计丢帧毫秒（队列满丢弃的音频时长，随帧带给消费端做丢帧告警）
+    pub dropped_total_ms: u64,
 }
 
 // 采集句柄
@@ -130,6 +133,7 @@ impl AudioCapture for MockAudioCapture {
                     sample_rate: 16000,
                     channels: 1,
                     captured_at_ms: tick * interval,
+                    dropped_total_ms: 0,
                 };
                 if tx.send(frame).is_err() {
                     break;

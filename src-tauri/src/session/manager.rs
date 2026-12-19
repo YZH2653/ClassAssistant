@@ -53,6 +53,8 @@ pub enum ManagerCmd {
     Level {
         level: f32,
     },
+    // 采集侧累计丢帧越过告警阈值（丢帧可见 #5）
+    AudioDropped,
     SummaryDone(Result<SummaryResult, SummaryError>),
 }
 
@@ -178,6 +180,9 @@ impl Actor {
                 ManagerCmd::Asr(event) => self.handle_asr(event),
                 ManagerCmd::AsrDone { session_id } => self.handle_asr_done(session_id),
                 ManagerCmd::Level { level } => self.handle_level(level),
+                ManagerCmd::AudioDropped => {
+                    self.emit_error(ErrorScope::Audio, "音频积压，可能丢失内容".to_string())
+                }
                 ManagerCmd::SummaryDone(result) => self.handle_summary(result),
             }
         }
@@ -547,6 +552,29 @@ impl Actor {
     }
 }
 
+// 丢帧告警阈值（#5）：累计丢帧自上次告警再增 >= 1000ms 时触发一次
+struct DropAlert {
+    last_alerted_ms: u64,
+}
+
+impl DropAlert {
+    fn new() -> Self {
+        Self {
+            last_alerted_ms: 0,
+        }
+    }
+
+    // 单调递增的累计丢帧毫秒；跨过阈值返回 true 并推进基线
+    fn should_alert(&mut self, dropped_total_ms: u64) -> bool {
+        if dropped_total_ms.saturating_sub(self.last_alerted_ms) >= 1000 {
+            self.last_alerted_ms = dropped_total_ms;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 // 采集 → ASR → 事件回传（单任务：批量推帧 + 限时等事件）
 async fn run_pipeline(
     asr: Arc<dyn AsrProvider>,
@@ -572,6 +600,7 @@ async fn run_pipeline(
 
     let mut max_peak = 0.0f32;
     let mut last_level = std::time::Instant::now();
+    let mut drop_alert = DropAlert::new();
 
     let mut finished = false;
     // 推流失败后不再送音频，但继续把事件送完，避免吞掉错误提示
@@ -579,6 +608,10 @@ async fn run_pipeline(
     loop {
         if !push_failed {
             while let Ok(frame) = frames.try_recv() {
+                // 丢帧可见（#5）：累计丢帧每再增 1 秒告警一次
+                if drop_alert.should_alert(frame.dropped_total_ms) {
+                    let _ = cmd_tx.try_send(ManagerCmd::AudioDropped);
+                }
                 let peak = crate::audio::peak_of_pcm(&frame.pcm_s16le);
                 if peak > max_peak {
                     max_peak = peak;
@@ -890,5 +923,73 @@ mod tests {
         assert!(saw_ready);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- 丢帧阈值逻辑（#5）----
+
+    #[test]
+    fn drop_alert_fires_only_on_thousand_ms_crossing() {
+        let mut alert = DropAlert::new();
+        assert!(!alert.should_alert(0));
+        assert!(!alert.should_alert(500));
+        assert!(!alert.should_alert(999));
+        assert!(alert.should_alert(1000), "首次跨过 1000ms 应告警");
+        assert!(!alert.should_alert(1500));
+        assert!(!alert.should_alert(1999));
+        assert!(alert.should_alert(2100), "再增 1000ms 应再次告警");
+        assert!(!alert.should_alert(3099));
+        assert!(alert.should_alert(3100));
+    }
+
+    #[test]
+    fn drop_alert_single_jump_alerts_once() {
+        let mut alert = DropAlert::new();
+        assert!(alert.should_alert(2500), "单帧跳增只告警一次");
+        assert!(!alert.should_alert(2600));
+    }
+
+    // 造一串带累计丢帧的音频帧喂给泵循环，统计收到的告警命令数
+    async fn run_pump_with_dropped(dropped_values: &[u64]) -> usize {
+        let (frame_tx, frame_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        for &dropped in dropped_values {
+            frame_tx
+                .send(AudioFrame {
+                    pcm_s16le: vec![0xff, 0x7f], // 响亮样本，避开「未检测到声音」提示
+                    sample_rate: 16000,
+                    channels: 1,
+                    captured_at_ms: 0,
+                    dropped_total_ms: dropped,
+                })
+                .await
+                .unwrap();
+        }
+        drop(frame_tx);
+        // 并发收集命令（ASR 事件量会占满通道，需边跑边取，避免泵阻塞）
+        let collector = tokio::spawn(async move {
+            let mut cmd_rx = cmd_rx;
+            let mut alerts = 0;
+            while let Some(cmd) = cmd_rx.recv().await {
+                if matches!(cmd, ManagerCmd::AudioDropped) {
+                    alerts += 1;
+                }
+            }
+            alerts
+        });
+        let asr: Arc<dyn AsrProvider> = Arc::new(MockAsrProvider::fast());
+        run_pipeline(asr, frame_rx, cmd_tx, "drop-test".to_string()).await;
+        collector.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn backlog_frames_emit_single_audio_error() {
+        let alerts = run_pump_with_dropped(&[0, 600, 1200]).await;
+        assert_eq!(alerts, 1, "累计丢帧越过 1000ms 应告警一次");
+    }
+
+    #[tokio::test]
+    async fn backlog_frames_emit_error_per_threshold_crossing() {
+        let alerts = run_pump_with_dropped(&[0, 900, 1100, 2100]).await;
+        assert_eq!(alerts, 2, "两次跨过 1000ms 增量应各告警一次");
     }
 }

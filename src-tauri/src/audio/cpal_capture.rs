@@ -1,9 +1,15 @@
 // 真实麦克风采集（cpal，Windows 走 WASAPI）
-use std::sync::mpsc::{self as std_mpsc, SyncSender};
+//
+// 建流策略（#3）：
+//   a) 设备支持范围含 16000Hz → 直接以 16kHz 建流（整条链路免重采样，同率直通）
+//   b) 否则默认配置 + 抗混叠重采样回退（rubato 低通，替换旧线性插值）
+// 回调内复用 scratch 缓冲（#4），队列满丢帧时累计丢帧毫秒随帧带给消费端（#5）。
+use std::sync::mpsc::{self as std_mpsc, SyncSender, TrySendError};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
+use cpal::{SampleFormat, SampleRate, StreamConfig};
 
+use super::resample::AntiAliasResampler;
 use super::{apply_auto_gain, AudioCapture, AudioError, AudioFrame, CaptureHandle, CaptureOptions};
 
 // 目标采样率（下游 ASR 约定 16kHz 单声道 s16le）
@@ -100,22 +106,79 @@ fn pick_device(name: Option<&str>) -> Result<cpal::Device, AudioError> {
         .ok_or_else(|| AudioError("找不到麦克风设备，请检查系统声音设置".to_string()))
 }
 
-// 按设备默认配置建流，回调里转成 16kHz 单声道 s16le
+// 建流：优先 16kHz 直采（免重采样），否则默认配置 + 抗混叠重采样
 fn build_stream(
     tx: SyncSender<AudioFrame>,
     options: &CaptureOptions,
 ) -> Result<cpal::Stream, AudioError> {
     let device = pick_device(options.device_name.as_deref())?;
+
+    // a) 枚举支持配置：存在包含 16000Hz 的范围 → 直接 16kHz 建流
+    if let Some((format, config, channels)) = pick_16k_config(&device) {
+        let probe = build_with_format(
+            &device,
+            format,
+            &config,
+            TARGET_RATE,
+            channels,
+            tx.clone(),
+            options,
+        );
+        match probe {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                // 个别驱动声明支持却建流失败 → 回退默认配置 + 重采样
+                eprintln!("16kHz 直采建流失败，回退默认采样率：{err}");
+            }
+        }
+    }
+
+    // b) 默认配置 + 抗混叠重采样回退
     let supported = device
         .default_input_config()
         .map_err(|e| AudioError(format!("读取麦克风配置失败：{e}")))?;
     let input_rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
     let config: StreamConfig = supported.config();
-    let auto_gain = options.auto_gain;
-    let err_fn = |err: cpal::StreamError| eprintln!("audio stream error: {err}");
+    build_with_format(
+        &device,
+        supported.sample_format(),
+        &config,
+        input_rate,
+        channels,
+        tx,
+        options,
+    )
+}
 
-    let format = supported.sample_format();
+// 找一个包含 16000Hz 的支持范围（返回格式、16k 配置、声道数）
+fn pick_16k_config(
+    device: &cpal::Device,
+) -> Option<(SampleFormat, StreamConfig, usize)> {
+    let ranges = device.supported_input_configs().ok()?;
+    for range in ranges {
+        if range.min_sample_rate().0 <= TARGET_RATE && TARGET_RATE <= range.max_sample_rate().0 {
+            let supported = range.with_sample_rate(SampleRate(TARGET_RATE));
+            return Some((
+                supported.sample_format(),
+                supported.config(),
+                supported.channels() as usize,
+            ));
+        }
+    }
+    None
+}
+
+// 按指定配置建流，回调里经 FrameProcessor 转成 16kHz 单声道 s16le
+fn build_with_format(
+    device: &cpal::Device,
+    format: SampleFormat,
+    config: &StreamConfig,
+    input_rate: u32,
+    channels: usize,
+    tx: SyncSender<AudioFrame>,
+    options: &CaptureOptions,
+) -> Result<cpal::Stream, AudioError> {
     if !matches!(
         format,
         SampleFormat::F32
@@ -128,148 +191,229 @@ fn build_stream(
         return Err(AudioError(format!("暂不支持的音频格式：{format:?}")));
     }
 
-    let mut tick: u64 = 0;
-    let built = match supported.sample_format() {
-        SampleFormat::F32 => device
-            .build_input_stream(
-                &config,
-                move |data: &[f32], _| {
-                    let mut samples = to_mono_s16(data, channels);
-                    push_frame(&tx, &mut samples, input_rate, &mut tick, auto_gain);
-                },
+    let auto_gain = options.auto_gain;
+    let err_fn = |err: cpal::StreamError| eprintln!("audio stream error: {err}");
+
+    let built = match format {
+        SampleFormat::F32 => {
+            let mut proc = FrameProcessor::new(tx, channels, input_rate, auto_gain)?;
+            device.build_input_stream(
+                config,
+                move |data: &[f32], _| proc.push_f32(data),
                 err_fn,
                 None,
-            ),
-        SampleFormat::I16 => device
-            .build_input_stream(
-                &config,
-                move |data: &[i16], _| {
-                    let floats: Vec<f32> =
-                        data.iter().map(|s| *s as f32 / i16::MAX as f32).collect();
-                    let mut samples = to_mono_s16(&floats, channels);
-                    push_frame(&tx, &mut samples, input_rate, &mut tick, auto_gain);
-                },
+            )
+        }
+        SampleFormat::I16 => {
+            let mut proc = FrameProcessor::new(tx, channels, input_rate, auto_gain)?;
+            device.build_input_stream(
+                config,
+                move |data: &[i16], _| proc.push_i16(data),
                 err_fn,
                 None,
-            ),
-        SampleFormat::U16 => device
-            .build_input_stream(
-                &config,
-                move |data: &[u16], _| {
-                    let floats: Vec<f32> =
-                        data.iter().map(|s| (*s as f32 - 32768.0) / 32768.0).collect();
-                    let mut samples = to_mono_s16(&floats, channels);
-                    push_frame(&tx, &mut samples, input_rate, &mut tick, auto_gain);
-                },
+            )
+        }
+        SampleFormat::U16 => {
+            let mut proc = FrameProcessor::new(tx, channels, input_rate, auto_gain)?;
+            device.build_input_stream(
+                config,
+                move |data: &[u16], _| proc.push_u16(data),
                 err_fn,
                 None,
-            ),
-        SampleFormat::I32 => device
-            .build_input_stream(
-                &config,
-                move |data: &[i32], _| {
-                    let floats: Vec<f32> =
-                        data.iter().map(|s| *s as f32 / i32::MAX as f32).collect();
-                    let mut samples = to_mono_s16(&floats, channels);
-                    push_frame(&tx, &mut samples, input_rate, &mut tick, auto_gain);
-                },
+            )
+        }
+        SampleFormat::I32 => {
+            let mut proc = FrameProcessor::new(tx, channels, input_rate, auto_gain)?;
+            device.build_input_stream(
+                config,
+                move |data: &[i32], _| proc.push_i32(data),
                 err_fn,
                 None,
-            ),
-        SampleFormat::U32 => device
-            .build_input_stream(
-                &config,
-                move |data: &[u32], _| {
-                    let floats: Vec<f32> = data
-                        .iter()
-                        .map(|s| (*s as f64 / u32::MAX as f64 * 2.0 - 1.0) as f32)
-                        .collect();
-                    let mut samples = to_mono_s16(&floats, channels);
-                    push_frame(&tx, &mut samples, input_rate, &mut tick, auto_gain);
-                },
+            )
+        }
+        SampleFormat::U32 => {
+            let mut proc = FrameProcessor::new(tx, channels, input_rate, auto_gain)?;
+            device.build_input_stream(
+                config,
+                move |data: &[u32], _| proc.push_u32(data),
                 err_fn,
                 None,
-            ),
-        SampleFormat::F64 => device
-            .build_input_stream(
-                &config,
-                move |data: &[f64], _| {
-                    let floats: Vec<f32> = data.iter().map(|s| *s as f32).collect();
-                    let mut samples = to_mono_s16(&floats, channels);
-                    push_frame(&tx, &mut samples, input_rate, &mut tick, auto_gain);
-                },
+            )
+        }
+        SampleFormat::F64 => {
+            let mut proc = FrameProcessor::new(tx, channels, input_rate, auto_gain)?;
+            device.build_input_stream(
+                config,
+                move |data: &[f64], _| proc.push_f64(data),
                 err_fn,
                 None,
-            ),
+            )
+        }
         other => unreachable!("已在前面过滤不支持的格式：{other:?}"),
     };
     built.map_err(|e| AudioError(format!("打开麦克风失败：{e}")))
 }
 
-// 送一帧（队列满则丢帧，不阻塞音频线程）
-fn push_frame(
-    tx: &SyncSender<AudioFrame>,
-    samples: &mut Vec<i16>,
-    input_rate: u32,
-    tick: &mut u64,
-    auto_gain: bool,
-) {
-    if auto_gain {
-        apply_auto_gain(samples);
-    }
-    let output = resample_linear(samples, input_rate, TARGET_RATE);
-    if output.is_empty() {
+// f32 → s16 量化（与 to_mono_s16 同一实现，保证直通等价）
+fn quantize_s16(v: f32) -> i16 {
+    (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+}
+
+// 多声道 f32 → 单声道 f32（借用缓冲版，热路径用，消除每帧分配）
+fn to_mono_f32_into(samples: &[f32], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
+    if channels == 0 {
         return;
     }
-    let mut pcm = Vec::with_capacity(output.len() * 2);
-    let duration_ms = output.len() as u64 * 1000 / TARGET_RATE as u64;
-    for sample in &output {
-        pcm.extend_from_slice(&sample.to_le_bytes());
-    }
-    let frame = AudioFrame {
-        pcm_s16le: pcm,
-        sample_rate: TARGET_RATE,
-        channels: 1,
-        captured_at_ms: *tick,
-    };
-    *tick += duration_ms;
-    let _ = tx.try_send(frame);
+    out.extend(
+        samples
+            .chunks(channels)
+            .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32),
+    );
 }
 
-// 多声道 f32 → 单声道 s16
+// 多声道 f32 → 单声道 s16（纯函数，保留原签名给测试用）
 pub fn to_mono_s16(samples: &[f32], channels: usize) -> Vec<i16> {
-    if channels == 0 {
-        return Vec::new();
-    }
-    samples
-        .chunks(channels)
-        .map(|frame| {
-            let avg = frame.iter().sum::<f32>() / frame.len() as f32;
-            (avg.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
-        })
-        .collect()
+    let mut mono = Vec::new();
+    to_mono_f32_into(samples, channels, &mut mono);
+    mono.into_iter().map(quantize_s16).collect()
 }
 
-// 线性重采样
-pub fn resample_linear(input: &[i16], from_rate: u32, to_rate: u32) -> Vec<i16> {
-    if input.is_empty() || from_rate == 0 || to_rate == 0 {
-        return Vec::new();
+// 帧处理器：回调闭包持有，跨回调复用（缓冲复用 + 重采样状态 + 丢帧统计）
+struct FrameProcessor {
+    tx: SyncSender<AudioFrame>,
+    channels: usize,
+    auto_gain: bool,
+    // 重采样器（None = 同率直通快路径）
+    resampler: Option<AntiAliasResampler>,
+    // 时间轴（输出毫秒）
+    tick: u64,
+    // 累计丢帧毫秒（队列满丢弃的音频时长，随帧带给消费端）
+    dropped_total_ms: u64,
+    // ---- 可复用 scratch 缓冲（clear+extend，消除实时回调每帧堆分配）----
+    floats: Vec<f32>,    // 交错 f32 转换暂存
+    mono: Vec<f32>,      // 单声道 f32
+    resampled: Vec<f32>, // 重采样输出暂存
+    mono_s16: Vec<i16>,  // 量化输出暂存
+    // 帧载荷缓冲（所有权随帧转移，try_send 失败时回收复用）
+    payload: Vec<u8>,
+}
+
+impl FrameProcessor {
+    fn new(
+        tx: SyncSender<AudioFrame>,
+        channels: usize,
+        input_rate: u32,
+        auto_gain: bool,
+    ) -> Result<Self, AudioError> {
+        let resampler = if input_rate == TARGET_RATE {
+            None
+        } else {
+            Some(AntiAliasResampler::new(input_rate, TARGET_RATE)?)
+        };
+        Ok(Self {
+            tx,
+            channels,
+            auto_gain,
+            resampler,
+            tick: 0,
+            dropped_total_ms: 0,
+            floats: Vec::new(),
+            mono: Vec::new(),
+            resampled: Vec::new(),
+            mono_s16: Vec::new(),
+            payload: Vec::new(),
+        })
     }
-    if from_rate == to_rate {
-        return input.to_vec();
+
+    fn push_f32(&mut self, interleaved: &[f32]) {
+        self.floats.clear();
+        self.floats.extend_from_slice(interleaved);
+        self.finish();
     }
-    let out_len = (input.len() as u64 * to_rate as u64 / from_rate as u64).max(1) as usize;
-    let step = from_rate as f64 / to_rate as f64;
-    let mut out = Vec::with_capacity(out_len);
-    for index in 0..out_len {
-        let pos = index as f64 * step;
-        let low = pos.floor() as usize;
-        let frac = pos - low as f64;
-        let first = input.get(low).copied().unwrap_or(0) as f64;
-        let second = input.get(low + 1).copied().unwrap_or(first as i16) as f64;
-        out.push((first + (second - first) * frac).round() as i16);
+
+    fn push_i16(&mut self, interleaved: &[i16]) {
+        self.floats.clear();
+        self.floats
+            .extend(interleaved.iter().map(|&s| s as f32 / i16::MAX as f32));
+        self.finish();
     }
-    out
+
+    fn push_u16(&mut self, interleaved: &[u16]) {
+        self.floats.clear();
+        self.floats
+            .extend(interleaved.iter().map(|&s| (s as f32 - 32768.0) / 32768.0));
+        self.finish();
+    }
+
+    fn push_i32(&mut self, interleaved: &[i32]) {
+        self.floats.clear();
+        self.floats
+            .extend(interleaved.iter().map(|&s| s as f32 / i32::MAX as f32));
+        self.finish();
+    }
+
+    fn push_u32(&mut self, interleaved: &[u32]) {
+        self.floats.clear();
+        self.floats.extend(
+            interleaved
+                .iter()
+                .map(|&s| (s as f64 / u32::MAX as f64 * 2.0 - 1.0) as f32),
+        );
+        self.finish();
+    }
+
+    fn push_f64(&mut self, interleaved: &[f64]) {
+        self.floats.clear();
+        self.floats.extend(interleaved.iter().map(|&s| s as f32));
+        self.finish();
+    }
+
+    // 声道合并 → 抗混叠重采样（同率直通跳过）→ 量化/增益 → 打包送帧
+    fn finish(&mut self) {
+        to_mono_f32_into(&self.floats, self.channels, &mut self.mono);
+        self.mono_s16.clear();
+        if let Some(resampler) = &mut self.resampler {
+            self.resampled.clear();
+            resampler.process(&self.mono, &mut self.resampled);
+            self.mono_s16
+                .extend(self.resampled.iter().map(|&v| quantize_s16(v)));
+        } else {
+            self.mono_s16.extend(self.mono.iter().map(|&v| quantize_s16(v)));
+        }
+        if self.mono_s16.is_empty() {
+            return;
+        }
+        if self.auto_gain {
+            apply_auto_gain(&mut self.mono_s16);
+        }
+
+        // 打包 s16le：载荷 Vec 随帧转移，尽量复用已回收容量
+        let mut pcm = std::mem::take(&mut self.payload);
+        pcm.clear();
+        pcm.reserve(self.mono_s16.len() * 2);
+        for sample in &self.mono_s16 {
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+
+        let duration_ms = self.mono_s16.len() as u64 * 1000 / TARGET_RATE as u64;
+        let frame = AudioFrame {
+            pcm_s16le: pcm,
+            sample_rate: TARGET_RATE,
+            channels: 1,
+            captured_at_ms: self.tick,
+            dropped_total_ms: self.dropped_total_ms,
+        };
+        self.tick += duration_ms;
+        match self.tx.try_send(frame) {
+            Ok(()) => {}
+            Err(TrySendError::Full(frame) | TrySendError::Disconnected(frame)) => {
+                // 队列满丢帧：累计丢帧时长（后续帧携带该累计值），并回收载荷缓冲
+                self.dropped_total_ms += duration_ms;
+                self.payload = frame.pcm_s16le;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -286,20 +430,92 @@ mod tests {
     }
 
     #[test]
-    fn resample_keeps_length_ratio() {
-        let input: Vec<i16> = (0..480).map(|i| (i % 100) as i16).collect();
-        let out = resample_linear(&input, 48000, 16000);
-        assert_eq!(out.len(), 160);
-    }
-
-    #[test]
-    fn resample_is_identity_for_same_rate() {
-        let input = vec![1i16, 2, 3];
-        assert_eq!(resample_linear(&input, 16000, 16000), input);
-    }
-
-    #[test]
     fn mono_conversion_handles_zero_channels() {
         assert!(to_mono_s16(&[0.1], 0).is_empty());
+    }
+
+    #[test]
+    fn mono_into_matches_pure_version() {
+        let samples: Vec<f32> = (0..100).map(|i| i as f32 / 50.0 - 1.0).collect();
+        let mut mono = Vec::new();
+        to_mono_f32_into(&samples, 2, &mut mono);
+        let pure = to_mono_s16(&samples, 2);
+        assert_eq!(mono.len(), pure.len());
+        for (m, p) in mono.iter().zip(&pure) {
+            assert_eq!(quantize_s16(*m), *p);
+        }
+    }
+
+    // 同率直通：16kHz 输入逐样本等价于 to_mono_s16（#3a 免重采样链路）
+    #[test]
+    fn same_rate_frames_pass_through_unchanged() {
+        let (tx, rx) = std_mpsc::sync_channel(8);
+        let mut proc = FrameProcessor::new(tx, 1, TARGET_RATE, false).unwrap();
+        let samples: Vec<f32> = (0..160).map(|i| (i as f32 / 80.0 - 1.0) * 0.5).collect();
+        proc.push_f32(&samples);
+
+        let frame = rx.try_recv().unwrap();
+        assert_eq!(frame.sample_rate, TARGET_RATE);
+        assert_eq!(frame.channels, 1);
+        assert_eq!(frame.captured_at_ms, 0);
+        assert_eq!(frame.dropped_total_ms, 0);
+        let expect = to_mono_s16(&samples, 1);
+        let got: Vec<i16> = frame
+            .pcm_s16le
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(got, expect);
+    }
+
+    // 时间轴随输出毫秒推进
+    #[test]
+    fn frame_tick_advances_with_output_ms() {
+        let (tx, rx) = std_mpsc::sync_channel(8);
+        let mut proc = FrameProcessor::new(tx, 1, TARGET_RATE, false).unwrap();
+        for _ in 0..3 {
+            proc.push_f32(&vec![0.1f32; 160]); // 10ms@16k
+        }
+        let ticks: Vec<u64> = (0..3)
+            .map(|_| rx.try_recv().unwrap().captured_at_ms)
+            .collect();
+        assert_eq!(ticks, vec![0, 10, 20]);
+    }
+
+    // 队列满丢帧：累计丢帧毫秒随后续帧带给消费端（#5）
+    #[test]
+    fn dropped_frames_accumulate_ms_on_later_frames() {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        let mut proc = FrameProcessor::new(tx, 1, TARGET_RATE, false).unwrap();
+        proc.push_f32(&vec![0.2f32; 160]); // 入队成功
+        proc.push_f32(&vec![0.2f32; 160]); // 队列满 → 丢 10ms
+        proc.push_f32(&vec![0.2f32; 160]); // 队列满 → 再丢 10ms
+
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.dropped_total_ms, 0, "首帧尚未发生丢帧");
+
+        proc.push_f32(&vec![0.2f32; 160]); // 取走一帧后入队成功，携带累计 20ms
+        let second = rx.try_recv().unwrap();
+        assert_eq!(second.dropped_total_ms, 20);
+    }
+
+    // 48kHz 回调经重采样产出 16kHz 帧（长度比 + 抗混叠链路冒烟）
+    #[test]
+    fn resampled_frames_are_16k_mono() {
+        let (tx, rx) = std_mpsc::sync_channel(16);
+        let mut proc = FrameProcessor::new(tx, 1, 48000, false).unwrap();
+        let samples: Vec<f32> = (0..4800)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48000.0).sin() * 0.5)
+            .collect();
+        for chunk in samples.chunks(480) {
+            proc.push_f32(chunk);
+        }
+        let mut total = 0usize;
+        for _ in 0..10 {
+            let frame = rx.try_recv().unwrap();
+            assert_eq!(frame.sample_rate, TARGET_RATE);
+            total += frame.pcm_s16le.len() / 2;
+        }
+        assert_eq!(total, 1600, "4800@48k 应重采样为 1600@16k");
     }
 }
