@@ -312,15 +312,20 @@ impl Actor {
             self.finalize_session();
         } else {
             // 等 ASR 尾段事件（FunASR 结束帧后约 2 秒收尾定稿）入队处理完再定稿；
-            // 8 秒兜底：worker 挂死时也要出总结
+            // 4 秒兜底：worker 挂死时也要出总结（#8）
+            // 等待期间推「等待定稿」阶段，让等待可解释（#8）
+            let Some(ctx) = self.ctx.as_ref() else {
+                return Ok(self.snapshot());
+            };
+            let session_id = ctx.meta.id.clone();
+            self.emit(UiEvent::SummaryProgress(SummaryProgressEvent {
+                session_id: session_id.clone(),
+                stage: "finalizing".to_string(),
+                percent: Some(0),
+            }));
             let cmd_tx = self.cmd_tx.clone();
-            let session_id = self
-                .ctx
-                .as_ref()
-                .map(|c| c.meta.id.clone())
-                .unwrap_or_default();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
                 let _ = cmd_tx
                     .send(ManagerCmd::AsrDone { session_id })
                     .await;
@@ -387,12 +392,17 @@ impl Actor {
         }));
 
         let request = SummaryRequest {
-            session_id: id,
+            session_id: id.clone(),
             title,
             started_at,
             duration_ms,
             transcript_markdown: self.transcript_markdown(),
         };
+        self.emit(UiEvent::SummaryProgress(SummaryProgressEvent {
+            session_id: id,
+            stage: "generating".to_string(),
+            percent: Some(50),
+        }));
         let Ok(providers) = self.current_providers() else {
             self.emit_error(ErrorScope::Summary, "内部错误：无法获取总结服务".to_string());
             return;
@@ -453,7 +463,13 @@ impl Actor {
             AsrEvent::Error { message } => {
                 self.emit_error(ErrorScope::Asr, message);
             }
-            AsrEvent::Ended => {}
+            AsrEvent::Ended => {
+                // 双保险（#7）：置「识别已收尾」标记并触发幂等定稿；AsrDone 兜底保留不动
+                if let Some(ctx) = self.ctx.as_mut() {
+                    ctx.asr_done = true;
+                }
+                self.finalize_session();
+            }
         }
     }
 
@@ -467,29 +483,29 @@ impl Actor {
         }));
     }
 
-    fn handle_summary(&mut self, result: Result<SummaryResult, SummaryError>) {        // 先更新会话元数据，结束对 self.ctx 的借用
-        let (id, meta) = {
-            let Some(ctx) = self.ctx.as_mut() else {
-                return;
-            };
-            match &result {
-                Ok(res) => {
-                    ctx.meta.status = SessionStatus::Completed;
-                    ctx.meta.summary_generated_at = Some(res.generated_at.clone());
-                }
-                Err(err) => {
-                    ctx.meta.status = SessionStatus::Error;
-                    ctx.meta.error = Some(err.0.clone());
-                }
-            }
-            (ctx.meta.id.clone(), ctx.meta.clone())
-        };
-
+    fn handle_summary(&mut self, result: Result<SummaryResult, SummaryError>) {
         match result {
             Ok(res) => {
-                if self.machine.handle(SessionEvent::SummarizeOk).is_err() {
+                // 先过状态机（#6），成功后才把 meta 改成 Completed；
+                // 拒绝则 meta 置 Error 落盘并推送，绝不留下「meta 已完成但 summary.md 没写」
+                let Some(ctx) = self.ctx.as_ref() else {
+                    return;
+                };
+                let id = ctx.meta.id.clone();
+                if let Err(e) = self.machine.handle(SessionEvent::SummarizeOk) {
+                    // 状态机拒绝：尽力把状态机也推到 Error，保证磁盘/界面/状态机三者一致
+                    let _ = self.machine.handle(SessionEvent::Fail);
+                    self.fail_meta(ErrorScope::Summary, &e.message);
                     return;
                 }
+                let meta = {
+                    let Some(ctx) = self.ctx.as_mut() else {
+                        return;
+                    };
+                    ctx.meta.status = SessionStatus::Completed;
+                    ctx.meta.summary_generated_at = Some(res.generated_at.clone());
+                    ctx.meta.clone()
+                };
                 if let Err(e) = self.store.write_summary(&id, &res.markdown) {
                     self.emit_error(ErrorScope::Storage, e.0);
                 }
@@ -509,14 +525,33 @@ impl Actor {
                 self.emit_state(SessionStatus::Completed, None);
             }
             Err(err) => {
-                let _ = self.machine.handle(SessionEvent::Fail);
-                if let Err(e) = self.store.write_meta(&meta) {
-                    self.emit_error(ErrorScope::Storage, e.0);
+                // 同理先过状态机 Fail，再改 meta（#6）
+                if let Err(e) = self.machine.handle(SessionEvent::Fail) {
+                    self.fail_meta(
+                        ErrorScope::Summary,
+                        &format!("{}（状态机拒绝 Fail：{}）", err.0, e.message),
+                    );
+                    return;
                 }
-                self.emit_error(ErrorScope::Summary, err.0);
-                self.emit_state(SessionStatus::Error, None);
+                self.fail_meta(ErrorScope::Summary, &err.0);
             }
         }
+    }
+
+    // 总结失败/状态机拒绝时的统一收尾（#6）：meta 置 Error 落盘，磁盘/界面/状态机一致
+    fn fail_meta(&mut self, scope: ErrorScope, reason: &str) {
+        if let Some(ctx) = self.ctx.as_mut() {
+            ctx.meta.status = SessionStatus::Error;
+            ctx.meta.error = Some(reason.to_string());
+        }
+        if let Some(ctx) = self.ctx.as_ref() {
+            let meta = ctx.meta.clone();
+            if let Err(e) = self.store.write_meta(&meta) {
+                self.emit_error(ErrorScope::Storage, e.0);
+            }
+            self.emit_state(SessionStatus::Error, None);
+        }
+        self.emit_error(scope, reason.to_string());
     }
 
     fn emit_error(&self, scope: ErrorScope, message: String) {
@@ -667,11 +702,25 @@ fn fmt_ts(ms: u64) -> String {
     )
 }
 
+// 标题清洗（#9）：换行、# 与控制字符替换为空格，连续空白折叠、首尾裁剪，空则「未命名课程」
+fn sanitize_title(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| if c == '#' || c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "未命名课程".to_string()
+    } else {
+        collapsed
+    }
+}
+
 // 转写文件头
 fn transcript_header(meta: &SessionMeta) -> String {
     format!(
         "# 课堂转写：{}\n\n- 开始时间：{}\n- 识别引擎：{}\n\n## 转写正文",
-        meta.title,
+        sanitize_title(&meta.title),
         meta.started_at.clone().unwrap_or_default(),
         meta.asr_provider
     )
@@ -923,6 +972,121 @@ mod tests {
         assert!(saw_ready);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- 状态更新顺序（#6）----
+
+    #[tokio::test]
+    async fn summary_rejected_by_machine_marks_meta_error_without_summary_file() {
+        let root = std::env::temp_dir().join(format!("ca_reject_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let (manager, actor) =
+            SessionManager::create(fast_providers(), Arc::new(FsSessionStore::new(&root)), sink);
+        tokio::spawn(actor);
+
+        manager
+            .start(Some("拒绝路径".into()), CaptureOptions::default())
+            .await
+            .unwrap();
+
+        // 未下课就注入总结成功结果：状态机仍在 Recording，SummarizeOk 必被拒绝（#6）
+        manager
+            .tx
+            .send(ManagerCmd::SummaryDone(Ok(SummaryResult {
+                markdown: "## 知识点\n- 不该落盘".to_string(),
+                model: "mock".to_string(),
+                generated_at: chrono::Local::now().to_rfc3339(),
+            })))
+            .await
+            .unwrap();
+
+        let mut dir: Option<String> = None;
+        let mut got_error_status = false;
+        for _ in 0..200 {
+            if let Some(detail) = manager.get().await {
+                if detail.snapshot.meta.status == SessionStatus::Error {
+                    got_error_status = true;
+                    dir = detail.snapshot.data_dir.clone();
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(got_error_status, "状态机拒绝后 meta 未置 Error");
+
+        let dir = std::path::PathBuf::from(dir.unwrap());
+        let meta: SessionMeta =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta.status, SessionStatus::Error, "磁盘 meta 应落为 Error");
+        assert!(
+            meta.error.as_deref().is_some_and(|e| !e.is_empty()),
+            "meta.error 应记原因"
+        );
+        assert!(
+            !dir.join("summary.md").exists(),
+            "状态机拒绝不应产生 summary.md"
+        );
+
+        let mut saw_state_error = false;
+        let mut saw_app_error = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                UiEvent::State(ev) if ev.status == SessionStatus::Error => saw_state_error = true,
+                UiEvent::Error(_) => saw_app_error = true,
+                _ => {}
+            }
+        }
+        assert!(saw_state_error, "应推送界面状态 Error");
+        assert!(saw_app_error, "应推送错误提示");
+    }
+
+    // ---- 标题转义（#9）----
+
+    fn meta_with_title(title: &str) -> SessionMeta {
+        SessionMeta {
+            schema_version: 1,
+            id: "title-test".to_string(),
+            title: title.to_string(),
+            started_at: Some("2026-12-19T08:00:00+08:00".to_string()),
+            ended_at: None,
+            duration_ms: 0,
+            status: SessionStatus::Recording,
+            asr_provider: "mock".to_string(),
+            summarizer_provider: "mock".to_string(),
+            sample_rate: 16000,
+            channels: 1,
+            segment_count: 0,
+            word_count: 0,
+            summary_generated_at: None,
+            error: None,
+            app_version: "test".to_string(),
+            device: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn malicious_title_becomes_single_line_without_hash() {
+        let header = transcript_header(&meta_with_title("恶意\n标题 #二级\r\n### 更坏"));
+        let title_line = header.lines().next().unwrap();
+        assert!(title_line.starts_with("# 课堂转写："));
+        let title_part = &title_line["# 课堂转写：".len()..];
+        assert!(!title_part.contains('#'), "标题不应含 #：{title_part}");
+        assert_eq!(title_part, "恶意 标题 二级 更坏", "换行/井号应折叠为空格");
+        // 标题不破坏 Markdown 结构：固定 6 行（标题/空/开始时间/引擎/空/正文标题）
+        assert_eq!(header.lines().count(), 6, "标题应为单行：{header}");
+    }
+
+    #[test]
+    fn blank_title_falls_back_to_default_name() {
+        let header = transcript_header(&meta_with_title(" \n\t # "));
+        let title_line = header.lines().next().unwrap();
+        assert!(
+            title_line.ends_with("未命名课程"),
+            "空标题应回退「未命名课程」：{title_line}"
+        );
     }
 
     // ---- 丢帧阈值逻辑（#5）----

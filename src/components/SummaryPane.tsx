@@ -9,10 +9,12 @@ interface SummaryPaneProps {
   lastSummary: string | null;
 }
 
+// 阶段文案：区分「等待尾段定稿」与「生成总结」，让等待可解释（#8）
 const STAGE_LABEL: Record<string, string> = {
-  collecting: "整理转写",
-  generating: "生成总结",
-  saving: "保存中",
+  finalizing: "正在等待最后一句定稿…",
+  collecting: "正在整理转写…",
+  generating: "正在生成总结…",
+  saving: "正在保存…",
 };
 
 export function SummaryPane({
@@ -56,7 +58,7 @@ export function SummaryPane({
       <div className="flex-1 overflow-y-auto px-4 py-3 text-sm leading-7 text-slate-800">
         {status === "summarizing" && (
           <p className="text-amber-600">
-            {summaryStage ? `${STAGE_LABEL[summaryStage] ?? summaryStage}中…` : "生成总结中…"}
+            {summaryStage ? STAGE_LABEL[summaryStage] ?? summaryStage : "正在生成总结…"}
           </p>
         )}
         {!summaryMarkdown && !retained && status !== "summarizing" && (

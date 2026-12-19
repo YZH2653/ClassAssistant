@@ -57,7 +57,7 @@ export interface AsrSegmentEvent {
   end_ms: number;
 }
 
-export type SummaryStage = "collecting" | "generating" | "saving";
+export type SummaryStage = "finalizing" | "collecting" | "generating" | "saving";
 
 export interface SummaryProgressEvent {
   session_id: string;
