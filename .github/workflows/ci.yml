@@ -1,0 +1,42 @@
+# 持续集成（#13）：回归防线
+#
+# 工具链说明：本机（REDMI Book）使用 windows-gnu（MinGW）工具链，debug 测试二进制
+# 无法启动（0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND），必须 cargo test --release——
+# 这是本机工具链限制。CI 使用 GitHub runner 自带的 MSVC 工具链，debug/release
+# 均可正常运行，此处仍统一跑 release 模式测试，与本地可复现的命令保持一致。
+#
+# 顺序说明：npm run build 必须先于 cargo test——tauri::generate_context! 在编译期
+# 嵌入 frontendDist（../dist），dist/ 不入库（gitignore），必须先构建前端生成它，
+# 否则 Rust 编译直接报「frontendDist ... doesn't exist」。
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Setup Rust (stable)
+        # runner 自带 MSVC 工具链，rustup 默认 stable 即可
+        run: rustup default stable
+
+      - name: Frontend type-check + build
+        run: npm run build
+
+      - name: Rust tests (release)
+        working-directory: src-tauri
+        run: cargo test --release

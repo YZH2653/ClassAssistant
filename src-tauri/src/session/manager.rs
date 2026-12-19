@@ -14,7 +14,7 @@ use crate::domain::events::{
 use crate::domain::session::{SessionDetail, SessionMeta, SessionSnapshot, SessionStatus};
 use crate::domain::summary::{SummaryRequest, SummaryResult};
 use crate::domain::transcript::Segment;
-use crate::error::{AppError, ErrorScope};
+use crate::error::{redact_secrets, AppError, ErrorScope};
 use crate::session::state::{SessionEvent, SessionStateMachine};
 use crate::storage::{SessionPaths, SessionStore, StoreError};
 use crate::summarizer::{SummaryError, SummarizerProvider};
@@ -255,10 +255,14 @@ impl Actor {
         self.summary = None;
 
         let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel(64);
-        let capture = providers
-            .capture
-            .start(frame_tx, &options)
-            .map_err(|e| AppError::new(ErrorScope::Audio, e.0))?;
+        let capture = match providers.capture.start(frame_tx, &options) {
+            Ok(capture) => capture,
+            Err(e) => {
+                // 音频失败·采集启动失败（#12）：进文件日志供排查（脱敏后记，密钥绝不入日志）
+                log::error!("音频采集启动失败：{}", redact_secrets(&e.0));
+                return Err(AppError::new(ErrorScope::Audio, e.0));
+            }
+        };
         let (tok_tx, tok_rx) = mpsc::channel(64);
         std::thread::spawn(move || {
             while let Ok(frame) = frame_rx.recv() {
@@ -461,6 +465,8 @@ impl Actor {
                 }));
             }
             AsrEvent::Error { message } => {
+                // 识别中断（#12）：进文件日志供排查（脱敏后记，密钥绝不入日志）
+                log::error!("识别中断：{}", redact_secrets(&message));
                 self.emit_error(ErrorScope::Asr, message);
             }
             AsrEvent::Ended => {
@@ -525,6 +531,8 @@ impl Actor {
                 self.emit_state(SessionStatus::Completed, None);
             }
             Err(err) => {
+                // 总结失败（#12）：进文件日志供排查（脱敏后记，密钥绝不入日志）
+                log::error!("总结失败：{}", redact_secrets(&err.0));
                 // 同理先过状态机 Fail，再改 meta（#6）
                 if let Err(e) = self.machine.handle(SessionEvent::Fail) {
                     self.fail_meta(
@@ -625,6 +633,8 @@ async fn run_pipeline(
     let mut stream = match asr.start(config).await {
         Ok(stream) => stream,
         Err(e) => {
+            // 识别中断·流启动失败（#12）：在源头记日志（handle_asr 那条可能因 ctx 未就绪被丢）
+            log::error!("识别流启动失败：{}", redact_secrets(&e.0));
             let _ = cmd_tx
                 .send(ManagerCmd::Asr(AsrEvent::Error { message: e.0 }))
                 .await;
@@ -656,6 +666,8 @@ async fn run_pipeline(
                     let _ = cmd_tx.try_send(ManagerCmd::Level { level: peak });
                 }
                 if stream.push_audio(frame).await.is_err() {
+                    // 识别中断·推流失败（#12）：不再送音频，但继续把事件送完
+                    log::error!("识别流推流失败，音频不再送入识别");
                     push_failed = true;
                     break;
                 }
@@ -675,7 +687,11 @@ async fn run_pipeline(
                     break;
                 }
             }
-            Ok(None) => break,
+            Ok(None) => {
+                // 识别中断·流异常结束（#12）：事件源关闭却没等到 Ended
+                log::error!("识别流异常结束（未收到 Ended 信号）");
+                break;
+            }
             Err(_) => {}
         }
     }

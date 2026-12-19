@@ -71,6 +71,8 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     // 前端监听可能尚未就绪，先记账，由 get_settings 补发
     let (settings, warnings) = config_store.load_with_warning();
     for message in &warnings {
+        // 警告文案不含 API 密钥，可入日志（#12）
+        log::warn!("存储警告：{message}");
         crate::ipc::events::emit_storage_warning(app.handle(), message);
     }
     let providers: SharedProviders = Arc::new(RwLock::new(Arc::new(build_providers(&settings))));

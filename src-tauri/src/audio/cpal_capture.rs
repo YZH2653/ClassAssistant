@@ -128,7 +128,7 @@ fn build_stream(
             Ok(stream) => return Ok(stream),
             Err(err) => {
                 // 个别驱动声明支持却建流失败 → 回退默认配置 + 重采样
-                eprintln!("16kHz 直采建流失败，回退默认采样率：{err}");
+                log::warn!("16kHz 直采建流失败，回退默认采样率：{err}");
             }
         }
     }
@@ -192,7 +192,8 @@ fn build_with_format(
     }
 
     let auto_gain = options.auto_gain;
-    let err_fn = |err: cpal::StreamError| eprintln!("audio stream error: {err}");
+    // 流错误（#12）：打包后无控制台，eprintln 无人可见，必须进文件日志
+    let err_fn = |err: cpal::StreamError| log::error!("音频流错误：{err}");
 
     let built = match format {
         SampleFormat::F32 => {

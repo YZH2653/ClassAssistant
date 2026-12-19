@@ -9,6 +9,8 @@ use super::{dpapi, StoreError};
 // 密钥解密失败的警告文案（异机/异账户拷来的配置）
 pub const KEY_DECRYPT_WARNING: &str = "密钥无法解密（可能来自其他账户/机器），请重新填写";
 
+// Clone 只为把句柄搬进 spawn_blocking 闭包（#10）；读写实现保持同步不变
+#[derive(Clone)]
 pub struct ConfigStore {
     path: PathBuf,
 }

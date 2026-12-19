@@ -1,4 +1,7 @@
 // Tauri 命令（前端 invoke 入口）
+//
+// 异步命令内不做阻塞 IO（#10）：配置/存储的同步读写一律包 tokio::task::spawn_blocking，
+// ConfigStore/SessionStore 自身保持同步实现不变。
 use serde::Serialize;
 use tauri::State;
 
@@ -6,6 +9,19 @@ use crate::app::{build_providers, AppState};
 use crate::domain::session::{SessionDetail, SessionSnapshot};
 use crate::domain::settings::{AppSettings, ProviderKind, TestResult};
 use crate::error::{AppError, ErrorScope};
+use crate::storage::config_store::ConfigStore;
+
+// 后台阻塞任务自身失败（panic/取消）的统一映射
+fn join_err(e: tokio::task::JoinError) -> AppError {
+    AppError::new(ErrorScope::Storage, format!("后台文件任务失败：{e}"))
+}
+
+// 在阻塞线程上读配置（文件 IO 不占用异步执行器）
+async fn load_settings(store: ConfigStore) -> Result<AppSettings, AppError> {
+    tokio::task::spawn_blocking(move || store.load())
+        .await
+        .map_err(join_err)
+}
 
 // 应用信息
 #[derive(Serialize)]
@@ -39,7 +55,7 @@ pub async fn start_class(
     state: State<'_, AppState>,
     title: Option<String>,
 ) -> Result<SessionDetail, AppError> {
-    let settings = state.config_store.load();
+    let settings = load_settings(state.config_store.clone()).await?;
     if settings.asr.provider == ProviderKind::Mimo && settings.asr.api_key.trim().is_empty() {
         return Err(AppError::new(
             ErrorScope::Session,
@@ -94,7 +110,10 @@ pub fn reveal_data_dir(state: State<'_, AppState>) -> Result<(), AppError> {
 }
 
 #[tauri::command]
-pub fn get_settings(state: State<'_, AppState>, app: tauri::AppHandle) -> AppSettings {
+pub async fn get_settings(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<AppSettings, AppError> {
     // 补发启动时的存储警告（setup 发出时前端监听可能尚未就绪，只发一次）
     let pending = state
         .startup_warnings
@@ -104,26 +123,29 @@ pub fn get_settings(state: State<'_, AppState>, app: tauri::AppHandle) -> AppSet
     for message in pending {
         crate::ipc::events::emit_storage_warning(&app, &message);
     }
-    state.config_store.load()
+    load_settings(state.config_store.clone()).await
 }
 
 // 最近一次总结（复位误触后仍可复制）
 #[tauri::command]
-pub fn get_last_summary(state: State<'_, AppState>) -> Result<Option<String>, AppError> {
-    state
-        .store
-        .read_last_summary()
+pub async fn get_last_summary(state: State<'_, AppState>) -> Result<Option<String>, AppError> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || store.read_last_summary())
+        .await
+        .map_err(join_err)?
         .map_err(|e| AppError::new(ErrorScope::Storage, e.0))
 }
 
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<(), AppError> {
-    state
-        .config_store
-        .save(&settings)
+    let store = state.config_store.clone();
+    let to_save = settings.clone();
+    tokio::task::spawn_blocking(move || store.save(&to_save))
+        .await
+        .map_err(join_err)?
         .map_err(|e| AppError::new(ErrorScope::Storage, e.0))?;
     let providers = build_providers(&settings);
     let mut guard = state
@@ -139,7 +161,7 @@ pub async fn test_provider_connection(
     state: State<'_, AppState>,
     kind: String,
 ) -> Result<TestResult, AppError> {
-    let settings = state.config_store.load();
+    let settings = load_settings(state.config_store.clone()).await?;
     let config = match kind.as_str() {
         "asr" => settings.asr,
         "summarizer" => settings.summarizer,
