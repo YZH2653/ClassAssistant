@@ -94,7 +94,16 @@ pub fn reveal_data_dir(state: State<'_, AppState>) -> Result<(), AppError> {
 }
 
 #[tauri::command]
-pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
+pub fn get_settings(state: State<'_, AppState>, app: tauri::AppHandle) -> AppSettings {
+    // 补发启动时的存储警告（setup 发出时前端监听可能尚未就绪，只发一次）
+    let pending = state
+        .startup_warnings
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default();
+    for message in pending {
+        crate::ipc::events::emit_storage_warning(&app, &message);
+    }
     state.config_store.load()
 }
 

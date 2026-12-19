@@ -1,6 +1,6 @@
 // 应用装配：数据目录、Provider 工厂、会话编排启动
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -26,6 +26,8 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub app_version: String,
     pub store: Arc<dyn crate::storage::SessionStore>,
+    // 启动读配置产生的存储警告（前端就绪后由 get_settings 补发 app:error）
+    pub startup_warnings: Mutex<Vec<String>>,
 }
 
 // 按配置装配 Provider（识别：FunASR 本地 / 小米 MiMo / mock；总结：小米 MiMo / mock）
@@ -65,7 +67,12 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     setup_tray(app)?;
 
     let config_store = ConfigStore::new(data_dir.join("config.json"));
-    let settings = config_store.load();
+    // 启动时检查一次配置（损坏文件已备份、坏密文已置空），警告推送给前端；
+    // 前端监听可能尚未就绪，先记账，由 get_settings 补发
+    let (settings, warnings) = config_store.load_with_warning();
+    for message in &warnings {
+        crate::ipc::events::emit_storage_warning(app.handle(), message);
+    }
     let providers: SharedProviders = Arc::new(RwLock::new(Arc::new(build_providers(&settings))));
     let store: Arc<dyn crate::storage::SessionStore> = Arc::new(FsSessionStore::new(&data_dir));
 
@@ -87,6 +94,7 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         data_dir,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         store,
+        startup_warnings: Mutex::new(warnings),
     });
     Ok(())
 }

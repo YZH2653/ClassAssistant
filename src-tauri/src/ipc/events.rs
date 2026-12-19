@@ -1,7 +1,7 @@
 // UiEvent → 前端事件（事件名与 src/types/ipc.ts 一致）
 use tauri::{AppHandle, Emitter, Runtime};
 
-use crate::domain::events::UiEvent;
+use crate::domain::events::{AppErrorEvent, UiEvent};
 
 pub const EVT_SESSION_STATE: &str = "session:state";
 pub const EVT_ASR_PARTIAL: &str = "asr:partial";
@@ -21,4 +21,16 @@ pub fn emit_ui_event<R: Runtime>(app: &AppHandle<R>, event: &UiEvent) {
         UiEvent::Level(payload) => app.emit(EVT_AUDIO_LEVEL, payload),
         UiEvent::Error(payload) => app.emit(EVT_APP_ERROR, payload),
     };
+}
+
+// 存储类告警（配置损坏/密钥解密失败）→ app:error（可恢复）
+pub fn emit_storage_warning<R: Runtime>(app: &AppHandle<R>, message: &str) {
+    emit_ui_event(
+        app,
+        &UiEvent::Error(AppErrorEvent {
+            scope: "storage".to_string(),
+            message: message.to_string(),
+            recoverable: true,
+        }),
+    );
 }

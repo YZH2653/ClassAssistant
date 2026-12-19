@@ -1,5 +1,6 @@
 // 会话与配置存储抽象
 pub mod config_store;
+pub mod dpapi;
 pub mod fs_store;
 
 use std::path::PathBuf;
